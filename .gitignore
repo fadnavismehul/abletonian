@@ -22,3 +22,6 @@ testing/**/Backup/
 
 # Ableton manual text is fetched locally by scripts/fetch_manual.py; it is Ableton's copyright.
 docs/ableton-manual/*/
+
+# Move Set bundles carry Ableton core library samples; they are built locally by scripts/move_love_story.py.
+testing/move/*.ablbundle
