@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Matches any USB audio class device. The app then checks for a UAC2
+     AudioStreaming interface with an isochronous OUT endpoint. No vendor or
+     product ID is assumed for Move. -->
+<resources>
+    <usb-device class="1" />
+</resources>
