@@ -47,6 +47,8 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `set_track_output_routing` | `ableton.set_track_output_routing` | Set Audio To / MIDI To by display name, such as `Main` or a group name. |
 | `set_device_sidechain` | `ableton.set_device_sidechain` | Point a Compressor's sidechain input at a source by display name (`from_track`, such as `"2-32 Pad Kit Jazz"` or just `"32 Pad Kit Jazz"` when unique) and an optional `channel` (`"Post FX"`). Transformative, one undo step, batchable. Only the routing: "S/C On" is set with `set_device_parameter`. Checked in Live 12.4.16 on 2026-11-08 (issue #49); there only Compressor exposes a sidechain, not Glue Compressor or Gate. |
 | `set_clip_gain` | `ableton.set_clip_gain` | Set an arrangement audio clip's Gain in dB (`-3`, `"-3 dB"`, `"-inf dB"`). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name. Transformative, one undo step, batchable. See [Clips](#clips). Checked in Live 12.4.16 on 2026-11-08 (issue #50). |
+| `browse_library` | `ableton.browse_library` | List or search Live's browser (`Application.browser`) to find a preset, rack, sample or plugin to load. `path` is a root (`instruments`, `sounds`, `drums`, `audio_effects`, `midi_effects`, `max_for_live`, `plugins`, `clips`, `samples`, `packs`, `user_library`, `current_project`, `user_folders`; "Audio Effects" also works) plus child names joined with `/` (a `/` inside a name is written `\/`). Without `query` it lists direct children, or the roots; with `query` it searches names (case-insensitive substring) under the path or every root, breadth first, and stops after 5,000 items or 2.0 seconds with `"truncated": true` and a note to give a `path`. `limit` defaults to 50, at most 200. Items carry `name`, `path`, `is_folder`, `is_loadable`, `is_device` and `uri`. Read-only: never changes the Set or the selection. See [Browser](#browser). Not validated in Live (RFC 0005, issue #51). |
+| `load_browser_item` | `ableton.load_browser_item` | Load a browser item (by its `path` from `browse_library`) onto a track with `Browser.load_item`, after selecting the track and before putting the earlier selection back. The item must be loadable. Outside `audio_effects` and `midi_effects`, a track that already has devices needs `confirm=true`, because an instrument or sound replaces the current instrument; the refusal names the devices. Returns the devices before and after, a note to check with `list_devices`, and a warning when nothing visible changed. Transformative, one undo step, not batchable. See [Browser](#browser). Not validated in Live (RFC 0005, issue #51). |
 | `set_track_properties` | `ableton.set_track_properties` | Rename and recolour (`"#RRGGBB"` or a palette index). Live shows a return's letter in front of its name, so a leading `A-` is dropped when renaming return A. |
 | `set_device_properties` | `ableton.set_device_properties` | Rename a device (`Device.name`), at the top of a track or inside racks by its path. Transformative. Returns the name and printed path before and after; renaming can change the device's own path and a same-named sibling's (issue #46). |
 | `set_chain_properties` | `ableton.set_chain_properties` | Rename a rack chain (`Chain.name`). `chain` is the rack's path plus the chain's name or index: `"Vocal Rack/Main"`, `"Drum Rack/returns/0"`. Transformative. Returns the name and path before and after. |
@@ -174,6 +176,45 @@ Rack inside a Drum Rack chain ("Snare" to "Snare X") also renamed that chain
 and its pad. The returned path already shows this
 (`C78 Core Kit/Snare X/Snare X`), so use the path from the result, not the
 old chain name. Each rename is one undo step.
+
+### Browser
+
+`browse_library` and `load_browser_item` (RFC 0005, issue #51) use
+`Live.Application.get_application().browser`. `live_ops._application()`
+imports `Live` only when called, and tests replace it through
+`live_ops._application_provider`. Every property below is a guess from the
+Live Object Model, not validated in Live:
+
+- `Browser.instruments`, `sounds`, `drums`, `audio_effects`, `midi_effects`,
+  `max_for_live`, `plugins`, `clips`, `samples`, `packs`, `user_library`,
+  `current_project` are root items, and `Browser.user_folders` is a list of
+  them. The list is shown as one root, `user_folders`.
+- `BrowserItem.name`, `uri`, `is_folder`, `is_device`, `is_loadable` and
+  `children` (`iter_children` only when `children` is missing).
+- `Browser.load_item(item)` loads onto `Song.view.selected_track`, which is
+  writable. A load onto a MIDI track that has an instrument replaces it.
+
+A path is the root key then child names, so `sounds/Brass/Solo Trumpet`.
+Later segments match exactly first, then without regard to case. When a
+folder holds two items with one name, the first is taken.
+
+The search is breadth first and counts every item it looks at. It stops at
+5,000 items or 2.0 seconds (`BROWSE_MAX_VISITS`, `BROWSE_MAX_SECONDS`, both
+guesses at safe numbers) and says so, but it cannot interrupt a single slow
+`children` read. Roots and the starting folder are never matches.
+
+`load_browser_item` checks that `selected_track` took the new value before it
+loads, and refuses if not, so an item cannot land on the wrong track. If it
+cannot tell tracks apart by Live identity it compares names. The earlier
+selection is restored in a `finally`, even when `load_item` raises; if that
+restore fails the result (or the error) says so. The load is wrapped in one
+undo step through `UNDO_STEP_METHODS`, not `BATCHABLE_METHODS`.
+
+To check in Live: whether `load_item` follows the selection at once, whether
+the device list changes before the call returns (the result's
+`devices_after` may lag), what happens for an instrument on an audio, return
+or main track, how long a search of `plugins` and `packs` takes, and whether
+each load is one undo step.
 
 ### Values by display text
 

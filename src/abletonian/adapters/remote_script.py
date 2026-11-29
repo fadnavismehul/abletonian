@@ -15,6 +15,8 @@ from abletonian.adapters.base import (
     AdapterRefused,
     AdapterUnavailable,
     Batch,
+    BrowseQuery,
+    BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
     ClipQuery,
@@ -115,6 +117,9 @@ class RemoteScriptAdapter:
     def list_clips(self, query: ClipQuery) -> dict[str, Any]:
         return self._send(query)
 
+    def browse_library(self, query: BrowseQuery) -> dict[str, Any]:
+        return self._send(query)
+
     def plan_drum_rack_extraction(self) -> dict[str, Any]:
         return self._call("workflow.plan_drum_rack_extraction", {"target_daw": self.target_daw})
 
@@ -189,6 +194,9 @@ class RemoteScriptAdapter:
         return self._send(change)
 
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]:
+        return self._send(change)
+
+    def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
         return self._send(change)
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]:

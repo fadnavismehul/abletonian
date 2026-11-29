@@ -35,6 +35,8 @@ TOOL_OPERATIONS = {
     "get_device": "get_device",
     "list_clips": "list_clips",
     "set_clip_gain": "set_clip_gain",
+    "browse_library": "browse_library",
+    "load_browser_item": "load_browser_item",
     "read_levels": "read_levels",
     "set_device_parameter": "set_device_parameter",
     "set_track_output_routing": "set_track_output_routing",
@@ -254,6 +256,37 @@ class CreateTrackOperationTests(unittest.TestCase):
         result = asyncio.run(mcp.call_tool("create_track", {"kind": "midi"}))
         text = result.content[0].text  # type: ignore[attr-defined]
         self.assertIn("cannot create track", text)
+        self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
+
+
+class BrowserOperationTests(unittest.TestCase):
+    """RFC 0005, issue #51."""
+
+    def test_browse_is_read_only(self) -> None:
+        operation = OPERATIONS["browse_library"]
+        self.assertIs(operation.safety_class, SafetyClass.READ_ONLY)
+        self.assertEqual(operation.capability, "browse_library")
+        self.assertTrue(operation.annotations().read_only_hint)
+
+    def test_load_is_transformative_and_not_batchable(self) -> None:
+        operation = OPERATIONS["load_browser_item"]
+        self.assertIs(operation.safety_class, SafetyClass.TRANSFORMATIVE)
+        self.assertEqual(operation.capability, "load_browser_item")
+        self.assertFalse(operation.annotations().read_only_hint)
+        with self.assertRaisesRegex(ValueError, "unsupported method"):
+            parse_batch([{"method": "ableton.load_browser_item", "params": {}}])
+
+    def test_an_older_script_without_the_capability_is_refused_locally(self) -> None:
+        bridge = Bridge({"daw.health": HEALTH})
+        mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+        asyncio.run(mcp.call_tool("check_bridge_health", {}))
+        for tool, args in (
+            ("browse_library", {}),
+            ("load_browser_item", {"track": 0, "item": "sounds/Pads/Warm Pad"}),
+        ):
+            with self.subTest(tool=tool):
+                text = asyncio.run(mcp.call_tool(tool, args)).content[0].text  # type: ignore[attr-defined]
+                self.assertIn("Not supported", text)
         self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
 
 

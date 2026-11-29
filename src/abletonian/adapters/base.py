@@ -142,6 +142,29 @@ class ClipQuery(_Request):
     track: TrackRef
 
 
+@dataclass(frozen=True)
+class BrowseQuery(_Request):
+    """List or search Live's browser (RFC 0005). Read-only.
+
+    ``path`` is a root key such as "drums" or "sounds/Brass"; ``query`` is a
+    name to search for under it. Limits match BROWSE_MAX_LIMIT in the Remote
+    Script's live_ops.py, which checks them again.
+    """
+
+    OPERATION: ClassVar[str] = "browse_library"
+    MAX_LIMIT: ClassVar[int] = 200
+
+    path: str | None = None
+    query: str | None = None
+    limit: int = 50
+
+    def __post_init__(self) -> None:
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int):
+            raise ValueError("limit must be a whole number")
+        if not 1 <= self.limit <= self.MAX_LIMIT:
+            raise ValueError(f"limit must be from 1 to {self.MAX_LIMIT}, got {self.limit}")
+
+
 # Realtime reads: they take wall-clock time and depend on playback, but do
 # not change the Set or the transport.
 
@@ -333,6 +356,25 @@ class DeviceDelete(_Request):
         return {"track": self.track, "device": self.device, "confirm": self.confirm is True}
 
 
+@dataclass(frozen=True)
+class BrowserLoad(_Request):
+    """Load a browser item onto a track (RFC 0005).
+
+    ``item`` is a ``path`` from browse_library. Without ``confirm`` the Remote
+    Script refuses when the load would replace the track's instrument. Not a
+    Change: it is not batchable.
+    """
+
+    OPERATION: ClassVar[str] = "load_browser_item"
+
+    track: TrackRef
+    item: str
+    confirm: bool = False
+
+    def params(self) -> dict[str, Any]:
+        return {"track": self.track, "item": self.item, "confirm": self.confirm is True}
+
+
 Change = (
     ParameterChange
     | RoutingChange
@@ -474,6 +516,8 @@ class DawAdapter(Protocol):
 
     def list_clips(self, query: ClipQuery) -> dict[str, Any]: ...
 
+    def browse_library(self, query: BrowseQuery) -> dict[str, Any]: ...
+
     def plan_drum_rack_extraction(self) -> dict[str, Any]: ...
 
     # Realtime read: samples meters over time; must not change the Set or transport.
@@ -503,6 +547,8 @@ class DawAdapter(Protocol):
     def set_device_sidechain(self, change: SidechainChange) -> dict[str, Any]: ...
 
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]: ...
+
+    def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]: ...
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]: ...
 
