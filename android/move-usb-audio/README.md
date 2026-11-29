@@ -1,80 +1,101 @@
 # Move USB Audio (Android)
 
-A small Android app that sends audio from a phone to an Ableton Move over
-USB-C, so Move can sample it. It is a proof of concept. It is separate from
-the Python MCP server in this repository and shares no code with it.
-
-Status: built and unit tested on a Mac. **Not yet run on a phone or a Move.**
-See "What has been tested" below.
+An Android app that sends audio from a phone to an Ableton Move over USB-C so
+Move can sample it. It is separate from the Python MCP server in this repository
+and shares no code with it.
 
 ## Why it exists
 
-Move (firmware 1.3 and later) can sample audio over USB-C. In standalone mode
-it acts as a USB Audio Class 2.0 (UAC2) device and the phone is the USB host.
-Ableton says most Android phones cannot send it audio, because Android's audio
-stack does not route output to it.
+Ableton Move (firmware 1.3 and later) can sample audio over USB-C. In standalone
+mode it acts as a USB Audio Class 2.0 (UAC2) device, and the phone acts as the
+USB host. Most Android phones cannot route audio to Move through Android's
+built-in audio stack.
 
-This app does not use Android's audio stack. It takes the USB device through
-Android's USB host API, hands the file descriptor to native code, and streams
-isochronous audio to Move with libusb. USB Audio Player PRO does something
-similar, which suggests the approach can work.
+This app bypasses Android's audio stack. It opens the USB device through
+Android's USB host API, passes the file descriptor to native code, and streams
+isochronous audio with libusb. Move needs a High Speed USB host. The app checks
+and displays the link speed it detects.
 
-Move needs a High Speed USB host. The app logs the link speed it sees.
+## Features
 
-## How it works
+- **One-handed dark interface**: Built with Jetpack Compose and Material 3 for
+  use next to a Move. Shows connection state (no device, permission needed,
+  connected, streaming, or error), device name, format, sample rate, link speed,
+  live stereo LED level meters with peak hold and a tap-to-clear clip indicator,
+  live stream health (buffer depth, underruns, feedback rate, and clock drift),
+  and a pinned start/stop button at the bottom.
+- **Four audio sources**:
+  - **Phone Audio**: Captures audio playing in other apps via
+    `AudioPlaybackCaptureConfiguration` (`MediaProjection`). Apps that opt out
+    of playback capture (such as Spotify) stay silent.
+  - **Microphone**: Captures live audio from the phone microphone directly into
+    Move.
+  - **Audio File**: Plays a local WAV, MP3, M4A, FLAC, or OGG file chosen from
+    the phone, with on-the-fly resampling to the device rate and a loop switch.
+  - **Test Tone**: Generates a steady 440 Hz sine wave to verify the USB link.
+- **Signal and latency controls**: Smoothed input gain (-24 dB to +12 dB) with
+  mute and 0 dB reset, stereo or mono sum toggle, and selectable latency
+  profiles (Low ~24 ms, Normal ~46 ms, Safe ~88 ms). All settings are remembered
+  between sessions.
+- **Background streaming and Quick Settings tile**: Every source runs inside
+  `StreamingService` with an ongoing notification and a Stop action. You can
+  also add the **Move Audio** tile to Android Quick Settings.
+- **Plug-in automation**: Optional auto-connect when a UAC2 device is plugged
+  in, and optional auto-start for sources that do not require an interactive
+  screen capture consent prompt.
+- **First-run guide and diagnostics**: Includes a short setup checklist and a
+  Diagnostics screen that displays both native UAC2 descriptor logs and app logs
+  and shares them as a `.txt` file.
 
-1. `MoveEngine.kt` looks for any USB device with an AudioStreaming interface
-   (class 0x01, subclass 0x02, protocol 0x20) that has an isochronous OUT
-   endpoint. It does not look for Move's vendor or product ID. It asks for
-   USB permission, opens a `UsbDeviceConnection`, claims every audio interface
-   with `force = true` (this detaches the kernel's `snd-usb-audio` driver),
-   and passes the file descriptor to native code.
-2. `move_streamer.cpp` starts libusb with `LIBUSB_OPTION_NO_DEVICE_DISCOVERY`
-   and wraps the descriptor with `libusb_wrap_sys_device`.
-3. It reads the raw configuration descriptor from the device and parses it in
-   `uac2.cpp`. Nothing about Move is hardcoded. The parser finds the
-   AudioControl interface, the AudioStreaming alternate setting with a PCM
-   isochronous OUT endpoint, its channel count, subslot size and bit depth,
-   the clock source (following clock selectors and multipliers), and any
-   explicit feedback IN endpoint. The raw bytes and the parsed result are
-   written to logcat.
-4. It asks the clock source for its supported rates with a RANGE request,
-   picks 48 kHz, then 44.1 kHz, and sets it with SET_CUR. It reads the rate
-   back with GET_CUR and uses what the device reports.
-5. On start it selects the streaming alternate setting and keeps 8 isochronous
-   OUT transfers in flight. A dedicated event thread runs libusb's event loop.
-   Each transfer holds about 1 ms of packets, worked out from the endpoint's
-   bInterval (at High Speed, one packet every 2^(bInterval-1) x 125 us).
-6. If the device has a feedback endpoint, its value (16.16 frames per
-   microframe at High Speed) decides how many frames go in each packet. If not,
-   a fractional accumulator spreads the nominal rate over packets (for
-   example 44.1 kHz at 8000 packets per second alternates 5 and 6 frames).
-7. A lock free single producer, single consumer ring of 16 bit stereo frames
-   sits between Java and native code. When it runs dry the packet is padded
-   with silence and counted as an underrun. Samples are converted to the
-   device's format: stereo goes on the first two channels and the rest are
-   zero.
+## How the native driver works
 
-There are two sources:
+1. `MoveEngine.kt` looks for any USB device with a UAC2 AudioStreaming interface
+   (class `0x01`, subclass `0x02`, protocol `0x20`) that has an isochronous OUT
+   endpoint. Nothing about Move's vendor or product ID is hardcoded. It requests
+   USB permission, opens a `UsbDeviceConnection`, claims audio interfaces with
+   `force = true` (detaching the kernel `snd-usb-audio` driver), and passes the
+   file descriptor to native code.
+2. `move_streamer.cpp` initializes libusb with
+   `LIBUSB_OPTION_NO_DEVICE_DISCOVERY` and wraps the file descriptor with
+   `libusb_wrap_sys_device`.
+3. It reads the raw configuration descriptor and parses it in `uac2.cpp`,
+   finding the AudioControl interface, best PCM AudioStreaming alternate
+   setting, clock source (following selectors and multipliers), and any explicit
+   feedback IN endpoint. Both the raw hex bytes and parsed tree are written to
+   logcat and to the in-memory diagnostic log.
+4. It queries the clock source with `RANGE`, prefers 48 kHz then 44.1 kHz, sets
+   the rate with `SET_CUR` if programmable, and reads back `GET_CUR`.
+5. Before writing into the cache-line-aligned lock-free stereo ring buffer,
+   `GainAndMeterProcessor` applies click-free smoothed gain, optional mono fold,
+   16-bit clipping, and atomic peak/clip metering with zero heap allocations.
+6. The libusb event thread (`MoveUsbEvent`, urgent audio priority) waits for
+   ring pre-roll to reach the configured target depth, then pulls frames through
+   `DriftResampler` (a PI-controlled 4-point cubic Hermite resampler that
+   compensates for crystal clock drift between the phone and Move). Explicit
+   feedback packets pass through `FeedbackTracker` (EMA smoothing, agreeing
+   outlier rejection, and 500 ms stale fallback).
+7. On `LIBUSB_TRANSFER_NO_DEVICE`, streaming stops immediately and signals the
+   UI layer to close cleanly.
 
-- **Test tone**: a 440 Hz sine written by a Kotlin thread. Use it first to
-  check the driver on its own. It runs only while the app is in front.
-- **System audio capture**: `CaptureService` is a foreground service of type
-  `mediaProjection`. It uses `AudioPlaybackCaptureConfiguration` and records
-  at the device's sample rate, so Android does any resampling. It needs the
-  RECORD_AUDIO permission and the screen capture consent. Pick "Entire
-  screen" if Android asks.
+## Screenshots
 
-**Apps that block playback capture stay silent.** Spotify is one. Android only
-captures apps that allow it. By Android's rules, an app that targets
-Android 10 or later allows capture of media and game audio unless it opts out,
-so most apps work, but check each app you want to sample.
+Captured on the Android 37 Pixel 8 Pro emulator using the built-in loopback USB
+simulator:
+
+| First-run guide | Connected | Streaming (440 Hz tone) |
+| --- | --- | --- |
+| ![First-run guide](docs/screenshots/01-first-run-guide.png) | ![Connected](docs/screenshots/03-main-connected.png) | ![Streaming](docs/screenshots/04-main-streaming-tone.png) |
+
+| Clip indicator (+11 dB) | Foreground notification | Diagnostics and logs |
+| --- | --- | --- |
+| ![Clip indicator](docs/screenshots/05-main-streaming-clip.png) | ![Notification](docs/screenshots/06-streaming-notification.png) | ![Diagnostics](docs/screenshots/07-diagnostics-logs.png) |
 
 ## Build
 
-You need JDK 17, the Android SDK with platform 37, and NDK 29.0.14206865.
-Gradle and CMake versions are pinned in the build files, and the Gradle
-wrapper downloads Gradle itself.
+You need JDK 17, Android SDK Platform 37, CMake 3.31.6, and NDK 29.0.14206865.
+Debug builds include both `arm64-v8a` (Pixel 8 Pro) and `x86_64` (Android
+emulator). Release builds include `arm64-v8a` only with R8 code shrinking and
+resource shrinking enabled.
 
 ```bash
 cd android/move-usb-audio
@@ -82,8 +103,32 @@ export ANDROID_HOME=/path/to/android/sdk
 ./gradlew assembleDebug
 ```
 
-The APK is `app/build/outputs/apk/debug/app-debug.apk`. It is built for
-arm64-v8a only, which covers the Pixel 8 Pro.
+On Windows PowerShell (if the toolchain is installed under `D:\Android`):
+
+```powershell
+$env:JAVA_HOME = "D:\Android\jdk\jdk-17.0.21.1+2"
+$env:ANDROID_HOME = "D:\Android\sdk"
+cd android\move-usb-audio
+.\gradlew.bat assembleDebug
+```
+
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+
+### Release signing
+
+To build a signed release APK locally, create `android/move-usb-audio/keystore.properties`
+(this file is gitignored and must never be committed):
+
+```properties
+storeFile=/path/to/release.keystore
+storePassword=your-store-password
+keyAlias=your-key-alias
+keyPassword=your-key-password
+```
+
+Then run `./gradlew assembleRelease`. Without `keystore.properties`, Gradle
+builds an unsigned release APK at
+`app/build/outputs/apk/release/app-release-unsigned.apk`.
 
 ## Install and run
 
@@ -91,72 +136,99 @@ arm64-v8a only, which covers the Pixel 8 Pro.
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-1. Put Move in standalone mode and connect it to the phone with a USB-C cable
-   that carries data.
-2. Open Move USB Audio. Android may offer to open the app when Move is
-   plugged in; accept, and tick "always" if you like.
-3. Tap **Connect** and grant USB permission. The screen shows the parsed
-   format, rate and whether feedback is in use.
-4. Tap **Start test tone**. Move should hear a 440 Hz tone on its USB input.
-5. Tap **Stop test tone**, then **Start system audio capture**, accept the
-   prompts, and play something in another app.
+1. Put Move in standalone mode (firmware 1.3 or later) and select USB-C as the
+   sampling input.
+2. Connect the phone to Move with a USB-C cable that carries data.
+3. Open Move USB Audio and approve the USB permission prompt. The connection
+   card displays the parsed format, sample rate, and link speed.
+4. Select **Test Tone** and tap **Start Test Tone**. Confirm Move hears the
+   440 Hz tone.
+5. Stop the test tone, switch to **Phone Audio**, **Microphone**, or **Audio
+   File**, and start streaming.
 
-## Logs
+## Diagnostics and logs
 
-Everything the app logs uses the tag `MoveUsbAudio`. libusb's own warnings use
-the tag `libusb`.
+Open the terminal icon in the top bar to view the combined native and app log,
+including Move's raw configuration descriptor in hex, parsed descriptors, clock
+path, `RANGE` response, and feedback values. Tap **Share Log File (.txt)** to
+export the log without needing `adb`.
+
+You can also read logcat directly:
 
 ```bash
 adb logcat -s MoveUsbAudio:V libusb:V
 ```
 
-After **Connect**, the log has the device and link speed, the raw
-configuration descriptor in hex, the parsed descriptors, the clock path, the
-RANGE response, the rate set, and the first feedback values. Please save that
-log from a real Move. It is what turns the synthetic test fixture into a real
-one.
+## Tests
 
-## Host unit tests
+### Host C++ unit tests
 
-The descriptor parser, rate and feedback helpers, ring buffer and format
-conversion are plain C++ and are tested on the computer:
+Tests the UAC2 descriptor parser, rate and feedback helpers, ring buffer, format
+conversion, latency profiles, gain/mono/clip DSP, PI Hermite drift resampler,
+feedback spike rejection, and diagnostic log ring:
 
 ```bash
 ./host-tests/run.sh
 ```
 
-The test descriptors are synthetic. They are shaped like what the Linux
-`f_uac2` USB gadget function produces, because Move probably uses that gadget.
-That is a guess and has not been checked against a real Move.
+### JVM unit tests
+
+Tests dB/meter math, native stats parsing, `LoopbackAudioSink`, and
+`LinearStereoResampler`:
+
+```bash
+./gradlew testDebugUnitTest
+```
+
+### Instrumented Compose UI tests
+
+Runs against a connected device or emulator (`connectedDebugAndroidTest`):
+
+```bash
+./gradlew connectedDebugAndroidTest
+```
 
 ## What has been tested
 
-- The APK builds (AGP 9.5.1, Gradle 9.9.2, compileSdk and targetSdk 37,
-  minSdk 29).
-- The host unit tests pass, with AddressSanitizer and UndefinedBehaviorSanitizer.
-- **Not tested on a phone or on Move.** No device was connected while this was
-  written, so the USB permission flow, kernel driver detach, rate setting,
-  isochronous streaming, feedback handling and playback capture are all
-  unverified.
+**Tested automatically and on the Android 37 Pixel 8 Pro emulator:**
+
+- Debug (`arm64-v8a` + `x86_64`) and Release (`arm64-v8a` + R8) builds succeed
+  with zero Kotlin warnings.
+- Host C++ unit tests pass (112 checks, 0 failures) with AddressSanitizer and
+  UndefinedBehaviorSanitizer in WSL2 Ubuntu 24.04 and with MSVC on Windows.
+- JVM unit tests pass (11 tests).
+- Compose instrumented UI tests (`MoveUiTest`) pass on the Android 37 emulator.
+- All screens, connection states, live 440 Hz loopback streaming, stereo LED
+  metering, clip latching, foreground notification with Stop action, and
+  diagnostics log screen were verified on the emulator using `LoopbackAudioSink`.
+
+**Still needs testing on a real phone and Move:**
+
+- Real USB host permission flow, kernel driver detach, and `libusb_wrap_sys_device`
+  with the updated native pipeline.
+- Capturing Move's real UAC2 configuration descriptor log via Diagnostics and
+  confirming clock negotiation, explicit feedback stability, and drift
+  compensation over a long session.
+- Real `MediaProjection` system audio capture, real microphone capture, real
+  audio file decoding on device, cable pull and reconnect recovery, and Quick
+  Settings tile behavior from another app.
 
 ## Known limits
 
 - One audio function per device is assumed: the first UAC2 AudioControl
   interface is used for clock requests.
 - Implicit feedback (a data IN endpoint used as the clock) is not supported.
-  Such a device would play at the nominal rate.
-- The phone's capture clock and Move's clock drift apart. The ring absorbs
-  this for a while; after that the app either drops frames (counted as
-  overruns) or pads with silence (counted as underruns). There is no
-  resampling to correct drift.
-- The test tone does not run in a foreground service, so it stops when the app
-  goes to the background.
+  Such a device plays at the nominal rate with ring-fill drift compensation.
+- Apps that opt out of Android playback capture (including Spotify) stay silent
+  when using Phone Audio. Use Audio File or Microphone as an alternative.
+- Auto-start cannot automatically launch Phone Audio because Android requires an
+  interactive user confirmation dialog for every `MediaProjection` session.
 
 ## Third party code
 
-`app/src/main/cpp/third_party/libusb-1.0.30/` is libusb 1.0.30, copied
-unchanged from the upstream release tarball (SHA-256
+`app/src/main/cpp/third_party/libusb-1.0.30/` is libusb 1.0.30, copied unchanged
+from the upstream release tarball (SHA-256
 `fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf`). Only the
-files for the Linux usbfs backend are included. libusb is licensed under the
-GNU LGPL 2.1 (see `COPYING` there) and is built as its own shared library,
+files for the Linux usbfs backend are included. libusb is licensed under the GNU
+LGPL 2.1 (see `COPYING` there) and is built as its own shared library,
 `libusb-1.0.so`.
