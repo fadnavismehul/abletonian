@@ -102,7 +102,7 @@ fun MainScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -150,8 +150,8 @@ fun MainScreen(
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(scrollState)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ConnectionCard(
                 uiState = uiState,
@@ -232,7 +232,7 @@ private fun ConnectionCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("connection_card")
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(MoveColors.Surface)
             .border(
                 1.dp,
@@ -241,10 +241,10 @@ private fun ConnectionCard(
                 } else {
                     MoveColors.Border
                 },
-                RoundedCornerShape(16.dp),
+                RoundedCornerShape(14.dp),
             )
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -401,11 +401,11 @@ private fun SourcePickerCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(MoveColors.Surface)
-            .border(1.dp, MoveColors.Border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .border(1.dp, MoveColors.Border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Text(
             text = "AUDIO SOURCE",
@@ -544,12 +544,12 @@ private fun SourceTile(
     Row(
         modifier = modifier
             .testTag("source_${source.id}")
-            .height(50.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(42.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
-            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -587,11 +587,11 @@ private fun InputControlsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(MoveColors.Surface)
-            .border(1.dp, MoveColors.Border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .border(1.dp, MoveColors.Border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         // Gain header
         Row(
@@ -664,6 +664,7 @@ private fun InputControlsCard(
             ),
             modifier = Modifier
                 .fillMaxWidth()
+                .height(34.dp)
                 .testTag("gain_slider"),
         )
 
@@ -863,11 +864,11 @@ private fun HealthStripCard(uiState: UiState) {
         modifier = Modifier
             .fillMaxWidth()
             .testTag("health_card")
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(MoveColors.Surface)
-            .border(1.dp, MoveColors.Border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .border(1.dp, MoveColors.Border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1005,7 +1006,7 @@ private fun BottomPrimaryControlBar(
             .background(MoveColors.Background)
             .border(1.dp, MoveColors.Border)
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         Button(
             onClick = if (isConnected) onStartStopClick else onConnectClick,
@@ -1013,10 +1014,10 @@ private fun BottomPrimaryControlBar(
                 containerColor = containerColor,
                 contentColor = contentColor,
             ),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp)
+                .height(56.dp)
                 .testTag("btn_primary_action"),
         ) {
             Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(24.dp))

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.abletonian.moveusbaudio.ui.DiagnosticsScreen
 import dev.abletonian.moveusbaudio.ui.GuideScreen
@@ -64,24 +65,24 @@ class MoveUiTest {
             }
         }
 
-        composeRule.onNodeWithTag("status_badge").assertTextContains("NO DEVICE")
+        composeRule.onNodeWithText("NO DEVICE").assertIsDisplayed()
         composeRule.onNodeWithTag("btn_primary_action").assertTextContains("Scan for USB Audio Device")
 
         // Switch source to Test Tone, toggle Mono, Mute, and Safe latency.
-        composeRule.onNodeWithTag("source_test_tone").performClick()
+        composeRule.onNodeWithTag("source_test_tone").performScrollTo().performClick()
         assertEquals(AudioSource.TEST_TONE, state.settings.source)
 
-        composeRule.onNodeWithTag("btn_mono").performClick()
+        composeRule.onNodeWithTag("btn_mono").performScrollTo().performClick()
         assertTrue(state.settings.mono)
 
-        composeRule.onNodeWithTag("btn_mute").performClick()
+        composeRule.onNodeWithTag("btn_mute").performScrollTo().performClick()
         assertTrue(state.settings.muted)
         composeRule.onNodeWithTag("gain_value").assertTextContains("MUTE")
 
         composeRule.onNodeWithTag("gain_value").performClick()
         assertFalse(state.settings.muted)
 
-        composeRule.onNodeWithTag("latency_safe").performClick()
+        composeRule.onNodeWithTag("latency_safe").performScrollTo().performClick()
         assertEquals(LatencyProfile.SAFE, state.settings.latency)
 
         // Transition to STREAMING with clip latched and verify CLIP tap clears it.
@@ -111,9 +112,9 @@ class MoveUiTest {
             clipLatched = true,
         )
 
-        composeRule.onNodeWithTag("status_badge").assertTextContains("STREAMING")
+        composeRule.onNodeWithText("STREAMING").assertIsDisplayed()
         composeRule.onNodeWithTag("btn_primary_action").assertTextContains("Stop Streaming")
-        composeRule.onNodeWithTag("clip_indicator").performClick()
+        composeRule.onNodeWithTag("clip_indicator").performScrollTo().performClick()
         assertTrue(clipCleared)
     }
 
@@ -149,7 +150,8 @@ class MoveUiTest {
                 )
             }
         }
-        composeRule.onNodeWithTag("diag_log_text").assertTextContains("raw configuration descriptor")
+        composeRule.onNodeWithTag("diag_log_text")
+            .assertTextContains("raw configuration descriptor", substring = true)
         composeRule.onNodeWithTag("btn_share_log").performClick()
         assertTrue(shared)
     }

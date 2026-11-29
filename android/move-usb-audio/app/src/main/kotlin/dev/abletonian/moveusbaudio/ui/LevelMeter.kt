@@ -54,11 +54,11 @@ fun StereoLevelMeterCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(MoveColors.Surface)
-            .border(1.dp, MoveColors.Border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .border(1.dp, MoveColors.Border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -160,7 +160,7 @@ private fun MeterBarRow(
         Canvas(
             modifier = Modifier
                 .weight(1f)
-                .height(14.dp),
+                .height(11.dp),
         ) {
             val segments = 32
             val gap = 2.5.dp.toPx()

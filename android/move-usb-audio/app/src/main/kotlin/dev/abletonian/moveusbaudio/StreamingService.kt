@@ -140,7 +140,7 @@ class StreamingService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Streaming ${source.label} to $deviceName")
             .setContentText("$rateText · Tap to open, or stop below")
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_stat_audio)
             .setContentIntent(openAppPi)
             .addAction(
                 Notification.Action.Builder(

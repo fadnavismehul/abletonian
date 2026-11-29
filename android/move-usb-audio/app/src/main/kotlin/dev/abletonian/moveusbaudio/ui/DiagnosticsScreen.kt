@@ -2,7 +2,6 @@ package dev.abletonian.moveusbaudio.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -150,16 +149,15 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .horizontalScroll(rememberScrollState()),
+                        .verticalScroll(rememberScrollState()),
                 ) {
                     SelectionContainer {
                         Text(
                             text = logText,
                             color = MoveColors.TextPrimary,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
+                            fontSize = 10.5.sp,
+                            lineHeight = 15.sp,
                             modifier = Modifier.testTag("diag_log_text"),
                         )
                     }
