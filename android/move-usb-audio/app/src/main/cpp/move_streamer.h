@@ -61,6 +61,7 @@ public:
     // dropped and counted as overruns.
     int write(const int16_t* interleavedStereo, int frames);
     int freeFrames() const { return static_cast<int>(ring_.space()); }
+    int ringFillFrames() const { return static_cast<int>(ring_.fill()); }
     int targetFillFrames() const { return static_cast<int>(targetFillFrames_.load(std::memory_order_relaxed)); }
 
     void setGainLinear(float gain) { dsp_.setGainLinear(gain); }

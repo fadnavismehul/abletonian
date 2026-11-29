@@ -43,6 +43,10 @@ JNIEXPORT jint JNICALL JNI_FN(nativeSampleRate)(JNIEnv*, jobject) {
 
 JNIEXPORT jint JNICALL JNI_FN(nativeFreeFrames)(JNIEnv*, jobject) { return streamer().freeFrames(); }
 
+JNIEXPORT jint JNICALL JNI_FN(nativeRingFillFrames)(JNIEnv*, jobject) {
+    return streamer().ringFillFrames();
+}
+
 JNIEXPORT jint JNICALL JNI_FN(nativeTargetFillFrames)(JNIEnv*, jobject) {
     return streamer().targetFillFrames();
 }

@@ -16,6 +16,7 @@ object NativeBridge {
     external fun nativeLastError(): String
     external fun nativeSampleRate(): Int
     external fun nativeFreeFrames(): Int
+    external fun nativeRingFillFrames(): Int
     external fun nativeTargetFillFrames(): Int
     external fun nativeSetGain(gainLinear: Float)
     external fun nativeSetMono(mono: Boolean)
