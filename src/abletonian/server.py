@@ -342,6 +342,13 @@ def build_mcp(
         name contains it (case-insensitive), or any of a list of names; omit it
         for all of them. Use this to check one value before or after setting
         it. Rack chains are listed by name and device count only.
+
+        A device with more than 40 parameters (Operator has about 250) is too
+        large to return in full, so when you give no parameters filter it
+        comes back in a short form: each parameter has only index, name, value
+        and display, and the result says "parameters_compact": true. Pass
+        parameters (a name or a list of names) to get min/max ranges and
+        options for just the ones you need.
         """
 
         wanted = tuple(parameters) if isinstance(parameters, list) else parameters

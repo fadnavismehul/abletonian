@@ -26,6 +26,9 @@ MAX_RACK_MACROS = 16
 # Racks inside racks are listed this deep; deeper chains are marked truncated.
 # list_devices' max_depth can lower it (issue #42).
 MAX_RACK_DEPTH = 4
+# get_device returns every parameter in full up to this many; above it, with
+# no name filter, each parameter is shortened (Operator has about 250).
+MAX_FULL_PARAMETERS = 40
 
 BATCHABLE_METHODS = (
     "ableton.set_device_parameter",
@@ -242,6 +245,13 @@ def get_device(song, params):
     max/is_quantized/value_items and RackDevice.chains/return_chains with
     Chain.devices (Cycling '74 LOM docs; all already used by list_devices
     and get_selected_rack_macros). Not yet run in Live.
+
+    Without a ``parameters`` filter, a device with more than
+    ``MAX_FULL_PARAMETERS`` parameters is returned in a short form (index,
+    name, value and display only) with ``parameters_compact`` true and a
+    ``note``, because the full form of Operator was 60,784 characters and the
+    MCP client rejected it. With a filter, or with that many parameters or
+    fewer, the full form is returned.
     """
 
     kind, index, track = resolve_track(song, _required(params, "track"))
@@ -267,9 +277,26 @@ def get_device(song, params):
         if return_chains:
             payload["return_chains"] = _chain_summaries(return_chains)
     payload["parameter_count"] = len(parameters)
-    payload["parameters"] = [
-        {"index": i, **_param_payload(parameter, original_name=True)} for i, parameter in selected
-    ]
+    if wanted is None and len(parameters) > MAX_FULL_PARAMETERS:
+        payload["parameters"] = [
+            {
+                "index": i,
+                "name": _str(parameter.name),
+                **_param_payload(parameter, compact=True),
+            }
+            for i, parameter in selected
+        ]
+        payload["parameters_compact"] = True
+        payload["note"] = (
+            f"This device has {len(parameters)} parameters, so each is shown as index, name, "
+            "value and display only. Pass parameters (a name or a list of names) to get "
+            "ranges and options for the ones you need."
+        )
+    else:
+        payload["parameters"] = [
+            {"index": i, **_param_payload(parameter, original_name=True)}
+            for i, parameter in selected
+        ]
     return {"track": _track_ref_payload(kind, index, track), "device": payload}
 
 

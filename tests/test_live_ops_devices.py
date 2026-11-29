@@ -240,6 +240,44 @@ class GetDeviceTests(unittest.TestCase):
         self.assertNotIn("devices", json.dumps(device["chains"]))
         self.assertEqual(device["return_chains"][0]["name"], "Room")
 
+    def test_a_device_with_many_parameters_comes_back_in_a_short_form(self):
+        self.kit.track.devices.append(simpler("Operator", parameter_count=250))
+
+        device = self.get("Operator")
+
+        self.assertTrue(device["parameters_compact"])
+        self.assertIn("parameters", device["note"])
+        self.assertEqual(device["parameter_count"], 250)
+        self.assertEqual(len(device["parameters"]), 250)
+        self.assertEqual(
+            device["parameters"][1],
+            {"index": 1, "name": "Param 0", "value": 0.5, "display": "50 %"},
+        )
+        short = len(json.dumps(device))
+        full = len(json.dumps(self.get("Operator", parameters="Param")))
+        self.assertLess(short, full)
+
+    def test_a_filter_gets_the_full_form_even_on_a_big_device(self):
+        self.kit.track.devices.append(simpler("Operator", parameter_count=250))
+
+        device = self.get("Operator", parameters=["Device On", "Param 100"])
+
+        self.assertNotIn("parameters_compact", device)
+        self.assertNotIn("note", device)
+        self.assertEqual([p["name"] for p in device["parameters"]], ["Device On", "Param 100"])
+        self.assertEqual(device["parameters"][0]["options"], ["Off", "On"])
+        self.assertEqual(device["parameters"][1]["min"], 0.0)
+        self.assertIn("original_name", device["parameters"][1])
+
+    def test_forty_parameters_still_come_back_in_full(self):
+        self.kit.track.devices.append(simpler("Simpler", parameter_count=40))
+        device = self.get("Simpler")
+        self.assertNotIn("parameters_compact", device)
+        self.assertIn("max", device["parameters"][1])
+
+        self.kit.track.devices.append(simpler("Simpler 2", parameter_count=41))
+        self.assertTrue(self.get("Simpler 2")["parameters_compact"])
+
     def test_reads_do_not_change_the_set(self):
         parameters = [
             parameter
