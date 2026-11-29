@@ -6,11 +6,14 @@
 // produces, because Move probably uses that gadget. That is a GUESS, not
 // something read from a real Move. The app logs Move's real descriptors to
 // logcat; once captured, add them here as a fixture.
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include "../app/src/main/cpp/audio_buffer.h"
+#include "../app/src/main/cpp/audio_dsp.h"
+#include "../app/src/main/cpp/diag_log.h"
 #include "../app/src/main/cpp/uac2.h"
 
 static int g_failures = 0;
@@ -293,6 +296,13 @@ static void testConvert() {
     const uint8_t want24[] = {0x00, 0x34, 0x12, 0x00, 0xFE, 0xFF, 0, 0, 0, 0, 0, 0};
     CHECK(std::memcmp(out, want24, sizeof want24) == 0);
 
+    // 24 bit in 3 byte subslots, 2 channels (fast path).
+    moveaudio::OutFormat s24Stereo{2, 3};
+    moveaudio::convertFrames(in, 2, s24Stereo, out);
+    const uint8_t want24Stereo[] = {0x00, 0x34, 0x12, 0x00, 0xFE, 0xFF,
+                                    0x00, 0xFF, 0x7F, 0x00, 0x00, 0x80};
+    CHECK(std::memcmp(out, want24Stereo, sizeof want24Stereo) == 0);
+
     // 32 bit subslots.
     moveaudio::OutFormat s32{2, 4};
     moveaudio::convertFrames(in, 1, s32, out);
@@ -306,6 +316,154 @@ static void testConvert() {
     CHECK(out[0] == (2000 & 0xFF) && out[1] == (2000 >> 8));
 }
 
+static void testLatencyProfiles() {
+    auto low = moveaudio::latencyConfigFor(moveaudio::LatencyProfile::Low);
+    auto norm = moveaudio::latencyConfigFor(moveaudio::LatencyProfile::Normal);
+    auto safe = moveaudio::latencyConfigFor(moveaudio::LatencyProfile::Safe);
+    CHECK(low.ringCapacityFrames == 4096 && low.targetFillMs == 20 && low.outTransfers == 4);
+    CHECK(norm.ringCapacityFrames == 8192 && norm.targetFillMs == 40 && norm.outTransfers == 6);
+    CHECK(safe.ringCapacityFrames == 16384 && safe.targetFillMs == 80 && safe.outTransfers == 8);
+    CHECK(low.targetFillFrames(48000) == 960);
+    CHECK(norm.targetFillFrames(48000) == 1920);
+    CHECK(safe.targetFillFrames(48000) == 3840);
+    // Clamps cleanly for extreme sample rates.
+    CHECK(low.targetFillFrames(384000) == low.ringCapacityFrames / 2);
+}
+
+static void testGainMonoAndMeter() {
+    moveaudio::GainAndMeterProcessor dsp;
+    dsp.setGainLinear(1.0f);
+    dsp.setMono(false);
+    dsp.reset();
+
+    int16_t in[8] = {1000, -2000, 16384, -16384, 0, 0, 500, 500};
+    int16_t out[8] = {};
+    dsp.process(in, out, 4);
+    CHECK(std::memcmp(in, out, sizeof in) == 0);
+
+    int peakL = 0, peakR = 0;
+    bool clipped = false;
+    dsp.consumeMeter(peakL, peakR, clipped);
+    CHECK(peakL == 5000 && peakR == 5000 && !clipped);
+
+    // Second consume should read zero after reset.
+    dsp.consumeMeter(peakL, peakR, clipped);
+    CHECK(peakL == 0 && peakR == 0 && !clipped);
+
+    // Mono fold averages L and R.
+    dsp.setMono(true);
+    int16_t stereo[4] = {4000, 0, -2000, 6000};
+    dsp.process(stereo, out, 2);
+    CHECK(out[0] == 2000 && out[1] == 2000);
+    CHECK(out[2] == 2000 && out[3] == 2000);
+
+    // Gain boost to 2x triggers clipping on full-scale signal.
+    dsp.setMono(false);
+    dsp.setGainLinear(2.0f);
+    dsp.reset();
+    int16_t hot[4] = {20000, -20000, 20000, -20000};
+    dsp.process(hot, out, 2);
+    CHECK(out[0] == 32767 && out[1] == -32768);
+    dsp.consumeMeter(peakL, peakR, clipped);
+    CHECK(clipped && peakL >= 9999 && peakR == 10000);
+}
+
+static void testDriftResamplerConvergence() {
+    // Simulate +200 ppm producer clock drift (producer runs faster than consumer)
+    // over 12 seconds at 48 kHz with a Normal ring (8192 cap, target 1920).
+    // Without drift compensation, +200 ppm over 12 s adds 115 frames/sec -> ~1380 frames
+    // and would eventually overflow; with PI Hermite resampling, fill stays locked near target.
+    for (double ppm : {200.0, -200.0}) {
+        moveaudio::StereoRing ring(8192);
+        moveaudio::DriftResampler resampler;
+        const uint32_t target = 1920;
+        resampler.reset(target);
+
+        // Pre-fill ring to target with a 440 Hz sine.
+        double phase = 0.0;
+        const double step = 2.0 * 3.14159265358979323846 * 440.0 / 48000.0;
+        auto pushSine = [&](int n) -> int {
+            std::vector<int16_t> buf(static_cast<size_t>(n) * 2);
+            for (int i = 0; i < n; ++i) {
+                const int16_t v = static_cast<int16_t>(std::sin(phase) * 16000.0);
+                buf[2 * i] = v;
+                buf[2 * i + 1] = static_cast<int16_t>(-v);
+                phase += step;
+            }
+            return static_cast<int>(ring.write(buf.data(), static_cast<uint32_t>(n)));
+        };
+        CHECK(pushSine(static_cast<int>(target)) == static_cast<int>(target));
+
+        double prodAcc = 0.0;
+        const double prodPerMs = 48.0 * (1.0 + ppm / 1e6);
+        int16_t out[48 * 2];
+        int underruns = 0;
+        int overruns = 0;
+
+        // Run 15,000 ms (15 seconds).
+        for (int ms = 0; ms < 15000; ++ms) {
+            prodAcc += prodPerMs;
+            const int toPush = static_cast<int>(prodAcc);
+            prodAcc -= toPush;
+            const int wrote = pushSine(toPush);
+            if (wrote < toPush) overruns += (toPush - wrote);
+
+            resampler.updateControl(ring.fill(), 0.001);
+            const int got = resampler.pull(ring, out, 48);
+            if (got < 48) ++underruns;
+        }
+        CHECK(underruns == 0);
+        CHECK(overruns == 0);
+        const int fillDiff = std::abs(static_cast<int>(ring.fill()) - static_cast<int>(target));
+        CHECK(fillDiff < 250);
+        const int64_t estPpm = resampler.driftPpm();
+        CHECK(std::abs(estPpm - static_cast<int64_t>(ppm)) < 80);
+    }
+}
+
+static void testFeedbackTracker() {
+    moveaudio::FeedbackTracker fb;
+    fb.reset(48.0);
+    CHECK(!fb.isActive(100));
+    CHECK(fb.framesPerPacket(100) == 48.0);
+
+    // Initial lock.
+    CHECK(fb.push(48.04, 100));
+    CHECK(fb.isActive(100));
+    CHECK(std::fabs(fb.framesPerPacket(100) - 48.04) < 1e-6);
+
+    // EMA smooths toward 48.00.
+    CHECK(fb.push(48.00, 110));
+    CHECK(std::fabs(fb.framesPerPacket(110) - 48.03) < 1e-6);
+
+    // Single-packet spike > 2% away is rejected.
+    CHECK(!fb.push(52.0, 120));
+    CHECK(fb.rejectedCount() == 1);
+    CHECK(std::fabs(fb.framesPerPacket(120) - 48.03) < 1e-6);
+
+    // Three consecutive packets at a new valid rate (50.0) re-lock.
+    CHECK(!fb.push(50.0, 130));
+    CHECK(!fb.push(50.0, 140));
+    CHECK(fb.push(50.0, 150));
+    CHECK(std::fabs(fb.framesPerPacket(150) - 50.0) < 1e-6);
+
+    // Stale after > 500 ms -> falls back to nominal.
+    CHECK(!fb.isActive(700));
+    CHECK(fb.framesPerPacket(700) == 48.0);
+}
+
+static void testDiagLog() {
+    auto& log = moveaudio::DiagLog::instance();
+    log.clear();
+    log.append('I', "hello %d", 42);
+    log.append('W', "warn %s", "test");
+    const std::string dump = log.dump();
+    CHECK(dump.find("I/native: hello 42") != std::string::npos);
+    CHECK(dump.find("W/native: warn test") != std::string::npos);
+    log.clear();
+    CHECK(log.dump().empty());
+}
+
 int main() {
     testFUac2Like();
     testNoFeedbackAndHighBandwidth();
@@ -317,6 +475,11 @@ int main() {
     testFeedback();
     testRing();
     testConvert();
+    testLatencyProfiles();
+    testGainMonoAndMeter();
+    testDriftResamplerConvergence();
+    testFeedbackTracker();
+    testDiagLog();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

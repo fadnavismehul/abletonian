@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio_buffer.h"
+#include "audio_dsp.h"
 #include "uac2.h"
 
 struct libusb_context;
@@ -26,10 +27,21 @@ struct Stats {
     int64_t overruns = 0;        // frames dropped because the ring was full
     int64_t packetsSent = 0;
     int64_t packetErrors = 0;
-    int64_t feedbackActive = 0;  // 1 when a valid feedback value is in use
+    int64_t feedbackActive = 0;  // 1 when a fresh valid feedback value is in use
     int64_t framesPerPacketMilli = 0;
     int64_t streaming = 0;
     int64_t sampleRate = 0;
+    int64_t peakLeftMilli = 0;   // 0..10000 since last stats poll
+    int64_t peakRightMilli = 0;  // 0..10000 since last stats poll
+    int64_t clipped = 0;         // 1 if clipping occurred since last stats poll
+    int64_t driftPpm = 0;        // active drift resampler adjustment in ppm
+    int64_t targetFillFrames = 0;
+    int64_t deviceLost = 0;      // 1 if USB transfer reported NO_DEVICE
+    int64_t highSpeed = 0;
+    int64_t channels = 0;
+    int64_t bitResolution = 0;
+    int64_t subslotBytes = 0;
+    int64_t feedbackPackets = 0;
 };
 
 class MoveStreamer {
@@ -44,15 +56,21 @@ public:
     void stop();
     void close();
 
-    // Producer side of the ring. Returns frames accepted; the rest are dropped
-    // and counted as overruns.
+    // Producer side of the ring. Applies smoothed gain, optional mono fold,
+    // and metering before writing. Returns frames accepted; the rest are
+    // dropped and counted as overruns.
     int write(const int16_t* interleavedStereo, int frames);
     int freeFrames() const { return static_cast<int>(ring_.space()); }
+    int targetFillFrames() const { return static_cast<int>(targetFillFrames_.load(std::memory_order_relaxed)); }
+
+    void setGainLinear(float gain) { dsp_.setGainLinear(gain); }
+    void setMono(bool mono) { dsp_.setMono(mono); }
+    void setLatencyProfile(LatencyProfile profile);
 
     uint32_t sampleRate() const { return rate_; }
     std::string info() const;
     std::string lastError() const;
-    Stats stats() const;
+    Stats stats();
 
 private:
     static void outCallback(libusb_transfer* t);
@@ -64,6 +82,8 @@ private:
     bool configureRate();
     void fail(const std::string& msg);
     void freeTransfers();
+    void releaseHandleLocked();
+    static int64_t steadyNowMs();
 
     mutable std::mutex mu_;  // guards open/start/stop/close and the strings
     libusb_context* ctx_ = nullptr;
@@ -87,7 +107,14 @@ private:
     double nominalFramesPerPacket_ = 0;
     int packetsPerTransfer_ = 1;
 
+    LatencyProfile latencyProfile_ = LatencyProfile::Normal;
+    LatencyConfig latencyCfg_{};
+    std::atomic<uint32_t> targetFillFrames_{1920};
+
     StereoRing ring_;
+    GainAndMeterProcessor dsp_;
+    DriftResampler resampler_;
+    FeedbackTracker fbTracker_;
     uac2::PacketClock clock_;
     std::vector<int16_t> scratch_;
 
@@ -96,14 +123,19 @@ private:
     std::atomic<int> inFlight_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> eventRun_{false};
+    std::atomic<bool> deviceLost_{false};
     std::thread eventThread_;
 
     std::atomic<bool> primed_{false};
+    std::atomic<bool> producerSeen_{false};
+    int64_t firstProducerMs_ = 0;
     std::atomic<int64_t> underruns_{0};
     std::atomic<int64_t> overruns_{0};
     std::atomic<int64_t> packets_{0};
     std::atomic<int64_t> packetErrors_{0};
-    std::atomic<int64_t> fbFramesPerPacketMicro_{0};  // 0 = no valid feedback yet
+    std::atomic<int64_t> fbFramesPerPacketMicro_{0};  // 0 = no active feedback
+    std::atomic<int64_t> fbPackets_{0};
+    std::atomic<int64_t> driftPpm_{0};
     std::atomic<int> fbLogBudget_{10};
 };
 

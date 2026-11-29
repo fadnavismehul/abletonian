@@ -1,8 +1,7 @@
 // JNI entry points for dev.abletonian.moveusbaudio.NativeBridge.
 #include <jni.h>
 
-#include <memory>
-
+#include "diag_log.h"
 #include "log.h"
 #include "move_streamer.h"
 
@@ -44,12 +43,57 @@ JNIEXPORT jint JNICALL JNI_FN(nativeSampleRate)(JNIEnv*, jobject) {
 
 JNIEXPORT jint JNICALL JNI_FN(nativeFreeFrames)(JNIEnv*, jobject) { return streamer().freeFrames(); }
 
+JNIEXPORT jint JNICALL JNI_FN(nativeTargetFillFrames)(JNIEnv*, jobject) {
+    return streamer().targetFillFrames();
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetGain)(JNIEnv*, jobject, jfloat gainLinear) {
+    streamer().setGainLinear(gainLinear);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetMono)(JNIEnv*, jobject, jboolean mono) {
+    streamer().setMono(mono == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetLatencyProfile)(JNIEnv*, jobject, jint profile) {
+    moveaudio::LatencyProfile p = moveaudio::LatencyProfile::Normal;
+    if (profile == 0) p = moveaudio::LatencyProfile::Low;
+    else if (profile == 2) p = moveaudio::LatencyProfile::Safe;
+    streamer().setLatencyProfile(p);
+}
+
+JNIEXPORT jstring JNICALL JNI_FN(nativeGetLogs)(JNIEnv* env, jobject) {
+    const std::string dump = moveaudio::DiagLog::instance().dump();
+    return env->NewStringUTF(dump.c_str());
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeClearLogs)(JNIEnv*, jobject) {
+    moveaudio::DiagLog::instance().clear();
+}
+
 JNIEXPORT jlongArray JNICALL JNI_FN(nativeStats)(JNIEnv* env, jobject) {
     const moveaudio::Stats s = streamer().stats();
-    const jlong v[] = {s.ringFill,     s.ringCapacity,   s.underruns,
-                       s.overruns,     s.packetsSent,    s.packetErrors,
-                       s.feedbackActive, s.framesPerPacketMilli, s.streaming,
-                       s.sampleRate};
+    const jlong v[] = {s.ringFill,
+                       s.ringCapacity,
+                       s.underruns,
+                       s.overruns,
+                       s.packetsSent,
+                       s.packetErrors,
+                       s.feedbackActive,
+                       s.framesPerPacketMilli,
+                       s.streaming,
+                       s.sampleRate,
+                       s.peakLeftMilli,
+                       s.peakRightMilli,
+                       s.clipped,
+                       s.driftPpm,
+                       s.targetFillFrames,
+                       s.deviceLost,
+                       s.highSpeed,
+                       s.channels,
+                       s.bitResolution,
+                       s.subslotBytes,
+                       s.feedbackPackets};
     const jsize n = sizeof v / sizeof v[0];
     jlongArray out = env->NewLongArray(n);
     env->SetLongArrayRegion(out, 0, n, v);

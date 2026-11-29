@@ -1,8 +1,10 @@
 #include "move_streamer.h"
 
+#include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -15,12 +17,11 @@
 namespace moveaudio {
 namespace {
 
-constexpr uint32_t kRingFrames = 8192;  // about 170 ms at 48 kHz
-constexpr int kOutTransfers = 8;
 constexpr int kFeedbackTransfers = 2;
 constexpr unsigned kControlTimeoutMs = 1000;
 constexpr uint8_t kReqTypeClassIfaceIn = 0xA1;   // device to host, class, interface
 constexpr uint8_t kReqTypeClassIfaceOut = 0x21;  // host to device, class, interface
+constexpr int64_t kMaxPreRollWaitMs = 120;
 
 void logLines(const std::string& text) {
     std::istringstream in(text);
@@ -39,15 +40,43 @@ const char* speedName(int s) {
     }
 }
 
+const char* latencyName(LatencyProfile p) {
+    switch (p) {
+        case LatencyProfile::Low: return "low";
+        case LatencyProfile::Safe: return "safe";
+        case LatencyProfile::Normal:
+        default: return "normal";
+    }
+}
+
 uint32_t le32(const uint8_t* p) {
     return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// Allocation-free hex formatter for real-time callbacks.
+void formatHexStack(const uint8_t* data, int len, char* dst, size_t dstSize) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    size_t pos = 0;
+    for (int i = 0; i < len && pos + 3 < dstSize; ++i) {
+        if (i > 0) dst[pos++] = ' ';
+        dst[pos++] = kDigits[data[i] >> 4];
+        dst[pos++] = kDigits[data[i] & 0x0F];
+    }
+    if (dstSize > 0) dst[pos] = '\0';
+}
+
 }  // namespace
 
-MoveStreamer::MoveStreamer() : ring_(kRingFrames) {}
+MoveStreamer::MoveStreamer()
+    : latencyCfg_(latencyConfigFor(LatencyProfile::Normal)),
+      ring_(latencyCfg_.ringCapacityFrames) {}
 
 MoveStreamer::~MoveStreamer() { close(); }
+
+int64_t MoveStreamer::steadyNowMs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
 
 void MoveStreamer::fail(const std::string& msg) {
     error_ = msg;
@@ -62,6 +91,35 @@ std::string MoveStreamer::info() const {
 std::string MoveStreamer::lastError() const {
     std::lock_guard<std::mutex> l(mu_);
     return error_;
+}
+
+void MoveStreamer::setLatencyProfile(LatencyProfile profile) {
+    std::lock_guard<std::mutex> l(mu_);
+    latencyProfile_ = profile;
+    latencyCfg_ = latencyConfigFor(profile);
+    const uint32_t target = latencyCfg_.targetFillFrames(rate_);
+    targetFillFrames_.store(target, std::memory_order_relaxed);
+    if (!running_.load()) {
+        ring_.reset(latencyCfg_.ringCapacityFrames);
+    }
+    LOGI("latency profile set to %s (ring=%u frames, target=%u ms / %u frames, transfers=%d)",
+         latencyName(profile), latencyCfg_.ringCapacityFrames, latencyCfg_.targetFillMs, target,
+         latencyCfg_.outTransfers);
+}
+
+void MoveStreamer::releaseHandleLocked() {
+    if (handle_) {
+        for (int iface : claimed_) libusb_release_interface(handle_, iface);
+        claimed_.clear();
+        // For a wrapped device this does not close the fd; Java owns it.
+        libusb_close(handle_);
+        handle_ = nullptr;
+    }
+    if (ctx_) {
+        libusb_exit(ctx_);
+        ctx_ = nullptr;
+    }
+    rate_ = 0;
 }
 
 bool MoveStreamer::readConfigDescriptor(std::vector<uint8_t>& raw) {
@@ -86,6 +144,10 @@ bool MoveStreamer::readConfigDescriptor(std::vector<uint8_t>& raw) {
         return false;
     }
     const int total = head[2] | (head[3] << 8);
+    if (total < 9) {
+        fail("configuration descriptor wTotalLength is smaller than header");
+        return false;
+    }
     raw.resize(total);
     r = libusb_get_descriptor(handle_, LIBUSB_DT_CONFIG, index, raw.data(), total);
     if (r != total) {
@@ -182,6 +244,7 @@ bool MoveStreamer::open(int fd) {
     std::lock_guard<std::mutex> l(mu_);
     error_.clear();
     info_.clear();
+    deviceLost_ = false;
 
     // libusb's own messages go to logcat under the tag "libusb".
     libusb_init_option opts[2];
@@ -198,9 +261,7 @@ bool MoveStreamer::open(int fd) {
     r = libusb_wrap_sys_device(ctx_, static_cast<intptr_t>(fd), &handle_);
     if (r != 0 || !handle_) {
         fail(std::string("libusb_wrap_sys_device failed: ") + libusb_error_name(r));
-        libusb_exit(ctx_);
-        ctx_ = nullptr;
-        handle_ = nullptr;
+        releaseHandleLocked();
         return false;
     }
 
@@ -214,7 +275,10 @@ bool MoveStreamer::open(int fd) {
     if (!highSpeed_) LOGW("device is not on a High Speed link; Move needs a High Speed host");
 
     std::vector<uint8_t> raw;
-    if (!readConfigDescriptor(raw)) return false;
+    if (!readConfigDescriptor(raw)) {
+        releaseHandleLocked();
+        return false;
+    }
     LOGI("raw configuration descriptor:");
     for (size_t off = 0; off < raw.size(); off += 32) {
         const size_t n = std::min<size_t>(32, raw.size() - off);
@@ -224,6 +288,7 @@ bool MoveStreamer::open(int fd) {
     std::string err;
     if (!uac2::parseConfig(raw.data(), raw.size(), cfg_, &err)) {
         fail("descriptor parse failed: " + err);
+        releaseHandleLocked();
         return false;
     }
     LOGI("parsed descriptors:");
@@ -232,6 +297,7 @@ bool MoveStreamer::open(int fd) {
     const uac2::AltSetting* alt = uac2::choosePlaybackAlt(cfg_);
     if (!alt) {
         fail("no UAC2 AudioStreaming alternate setting with a PCM isochronous OUT endpoint");
+        releaseHandleLocked();
         return false;
     }
     alt_ = *alt;
@@ -244,9 +310,12 @@ bool MoveStreamer::open(int fd) {
          fb ? "present" : "none");
     if (!fb && dataEp_.syncType() == 1)
         LOGW("asynchronous endpoint without explicit feedback (maybe implicit feedback); "
-             "using the nominal rate");
+             "using nominal rate with drift compensation");
 
-    if (!claim(cfg_.controlInterface) || !claim(alt_.interfaceNumber)) return false;
+    if (!claim(cfg_.controlInterface) || !claim(alt_.interfaceNumber)) {
+        releaseHandleLocked();
+        return false;
+    }
     r = libusb_set_interface_alt_setting(handle_, alt_.interfaceNumber, 0);
     LOGI("set interface %u alt 0: %s", alt_.interfaceNumber, libusb_error_name(r));
 
@@ -264,9 +333,13 @@ bool MoveStreamer::open(int fd) {
     LOGI("clock path: %s", path.c_str());
     if (clockId_ < 0) {
         fail("could not find the clock source for terminal " + std::to_string(alt_.terminalLink));
+        releaseHandleLocked();
         return false;
     }
-    if (!configureRate()) return false;
+    if (!configureRate()) {
+        releaseHandleLocked();
+        return false;
+    }
 
     fmt_.channels = alt_.channels;
     fmt_.subslotBytes = alt_.subslotSize;
@@ -277,24 +350,29 @@ bool MoveStreamer::open(int fd) {
     if (maxFramesPerPacket_ < static_cast<int>(std::ceil(nominalFramesPerPacket_))) {
         fail("endpoint max packet of " + std::to_string(dataEp_.bytesPerInterval()) +
              " bytes is too small for " + std::to_string(rate_) + " Hz");
+        releaseHandleLocked();
         return false;
     }
     packetsPerTransfer_ = std::max(1, static_cast<int>(std::lround(1000.0 / intervalUs_)));
     scratch_.assign(static_cast<size_t>(maxFramesPerPacket_) * 2, 0);
 
-    char buf[768];
+    targetFillFrames_.store(latencyCfg_.targetFillFrames(rate_), std::memory_order_relaxed);
+    ring_.reset(latencyCfg_.ringCapacityFrames);
+
+    char buf[896];
     std::snprintf(buf, sizeof buf,
                   "Device %04x:%04x, %s speed\n"
                   "Interface %u alt %u, endpoint 0x%02x (sync type %u)\n"
                   "Format: %u ch, %u byte subslot, %u bit\n"
                   "Rate: %u Hz (clock source %d)\n"
                   "Packet every %.0f us, nominal %.4f frames, max %d frames\n"
-                  "%d packets per transfer, %d transfers in flight\n"
+                  "%d packets per transfer, %d transfers in flight (%s latency)\n"
                   "Feedback endpoint: %s",
                   dd.idVendor, dd.idProduct, highSpeed_ ? "High" : "NOT High", alt_.interfaceNumber,
                   alt_.alternateSetting, dataEp_.address, dataEp_.syncType(), alt_.channels, alt_.subslotSize,
                   alt_.bitResolution, rate_, clockId_, intervalUs_, nominalFramesPerPacket_,
-                  maxFramesPerPacket_, packetsPerTransfer_, kOutTransfers,
+                  maxFramesPerPacket_, packetsPerTransfer_, latencyCfg_.outTransfers,
+                  latencyName(latencyProfile_),
                   hasFeedbackEp_ ? "yes" : "no (fractional accumulator)");
     if (hasFeedbackEp_) {
         char fbuf[96];
@@ -307,16 +385,43 @@ bool MoveStreamer::open(int fd) {
 }
 
 void MoveStreamer::fillTransfer(libusb_transfer* t) {
-    const int64_t fbMicro = fbFramesPerPacketMicro_.load(std::memory_order_relaxed);
-    const double fpp = fbMicro > 0 ? fbMicro / 1e6 : nominalFramesPerPacket_;
+    const int64_t nowMs = steadyNowMs();
+    const bool fbActive = hasFeedbackEp_ && fbTracker_.isActive(nowMs);
+    const double fpp = fbActive ? fbTracker_.framesPerPacket(nowMs) : nominalFramesPerPacket_;
+    fbFramesPerPacketMicro_.store(fbActive ? static_cast<int64_t>(fpp * 1e6) : 0, std::memory_order_relaxed);
+
+    // Pre-roll until the ring reaches the target fill (or kMaxPreRollWaitMs after first audio).
+    bool primed = primed_.load(std::memory_order_relaxed);
+    if (!primed && producerSeen_.load(std::memory_order_acquire)) {
+        const uint32_t target = targetFillFrames_.load(std::memory_order_relaxed);
+        const uint32_t fill = ring_.fill();
+        if (firstProducerMs_ == 0) firstProducerMs_ = nowMs;
+        if (fill >= target || (nowMs - firstProducerMs_) >= kMaxPreRollWaitMs) {
+            primed = true;
+            primed_.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    if (primed) {
+        const uint32_t fill = ring_.fill();
+        if (fill > 0) {
+            const double transferSec = (static_cast<double>(t->num_iso_packets) * intervalUs_) / 1e6;
+            resampler_.updateControl(fill, transferSec);
+            driftPpm_.store(resampler_.driftPpm(), std::memory_order_relaxed);
+        }
+    }
+
     const int bpf = fmt_.bytesPerFrame();
     uint8_t* p = t->buffer;
     for (int i = 0; i < t->num_iso_packets; ++i) {
         const int n = clock_.next(fpp, maxFramesPerPacket_);
-        const int got = static_cast<int>(ring_.read(scratch_.data(), static_cast<uint32_t>(n)));
+        int got = 0;
+        if (primed) {
+            got = resampler_.pull(ring_, scratch_.data(), n);
+        }
         if (got < n) {
             std::memset(scratch_.data() + 2 * got, 0, static_cast<size_t>(n - got) * 2 * sizeof(int16_t));
-            if (primed_.load(std::memory_order_relaxed)) underruns_.fetch_add(1, std::memory_order_relaxed);
+            if (primed) underruns_.fetch_add(1, std::memory_order_relaxed);
         }
         convertFrames(scratch_.data(), n, fmt_, p);
         t->iso_packet_desc[i].length = static_cast<unsigned>(n * bpf);
@@ -329,12 +434,29 @@ void MoveStreamer::outCallback(libusb_transfer* t) {
     for (int i = 0; i < t->num_iso_packets; ++i)
         if (t->iso_packet_desc[i].status != LIBUSB_TRANSFER_COMPLETED)
             self->packetErrors_.fetch_add(1, std::memory_order_relaxed);
+
+    if (t->status == LIBUSB_TRANSFER_NO_DEVICE) {
+        if (!self->deviceLost_.exchange(true)) {
+            LOGE("USB device lost during OUT transfer");
+        }
+        self->running_.store(false);
+        self->inFlight_.fetch_sub(1);
+        return;
+    }
+
     if (t->status == LIBUSB_TRANSFER_COMPLETED && self->running_.load()) {
         self->packets_.fetch_add(t->num_iso_packets, std::memory_order_relaxed);
         self->fillTransfer(t);
         int r = libusb_submit_transfer(t);
         if (r == 0) return;
-        LOGE("resubmitting OUT transfer failed: %s", libusb_error_name(r));
+        if (r == LIBUSB_ERROR_NO_DEVICE) {
+            if (!self->deviceLost_.exchange(true)) {
+                LOGE("USB device lost while resubmitting OUT transfer");
+            }
+            self->running_.store(false);
+        } else {
+            LOGE("resubmitting OUT transfer failed: %s", libusb_error_name(r));
+        }
     } else if (t->status != LIBUSB_TRANSFER_CANCELLED) {
         LOGE("OUT transfer ended with status %s", libusb_error_name(t->status));
     }
@@ -343,6 +465,14 @@ void MoveStreamer::outCallback(libusb_transfer* t) {
 
 void MoveStreamer::feedbackCallback(libusb_transfer* t) {
     auto* self = static_cast<MoveStreamer*>(t->user_data);
+    if (t->status == LIBUSB_TRANSFER_NO_DEVICE) {
+        if (!self->deviceLost_.exchange(true)) {
+            LOGE("USB device lost during feedback transfer");
+        }
+        self->running_.store(false);
+        self->inFlight_.fetch_sub(1);
+        return;
+    }
     if (t->status == LIBUSB_TRANSFER_COMPLETED) {
         const auto& d = t->iso_packet_desc[0];
         if (d.status == LIBUSB_TRANSFER_COMPLETED && d.actual_length >= 3) {
@@ -351,23 +481,36 @@ void MoveStreamer::feedbackCallback(libusb_transfer* t) {
             const double nominalPerUnit = self->rate_ * unitUs / 1e6;
             double perUnit = 0;
             int shift = 0;
-            const bool ok = uac2::decodeFeedback(b, static_cast<int>(d.actual_length), nominalPerUnit,
-                                                 &perUnit, &shift);
-            if (self->fbLogBudget_.load() > 0) {
-                self->fbLogBudget_.fetch_sub(1);
-                LOGI("feedback raw [%s] -> %s %.6f frames/unit (nominal %.6f, shift %d)",
-                     uac2::hex(b, d.actual_length).c_str(), ok ? "ok" : "rejected", perUnit, nominalPerUnit,
-                     shift);
-            }
-            if (ok) {
+            const bool decoded = uac2::decodeFeedback(b, static_cast<int>(d.actual_length), nominalPerUnit,
+                                                      &perUnit, &shift);
+            bool accepted = false;
+            if (decoded) {
                 const double perPacket = perUnit * (self->intervalUs_ / unitUs);
-                self->fbFramesPerPacketMicro_.store(static_cast<int64_t>(perPacket * 1e6));
+                accepted = self->fbTracker_.push(perPacket, steadyNowMs());
+                if (accepted) {
+                    self->fbPackets_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (self->fbLogBudget_.load(std::memory_order_relaxed) > 0) {
+                self->fbLogBudget_.fetch_sub(1, std::memory_order_relaxed);
+                char hexBuf[32];
+                formatHexStack(b, static_cast<int>(d.actual_length), hexBuf, sizeof hexBuf);
+                LOGI("feedback raw [%s] -> %s %.6f frames/unit (nominal %.6f, shift %d)",
+                     hexBuf, accepted ? "ok" : (decoded ? "spike-rejected" : "rejected"), perUnit,
+                     nominalPerUnit, shift);
             }
         }
         if (self->running_.load()) {
             int r = libusb_submit_transfer(t);
             if (r == 0) return;
-            LOGE("resubmitting feedback transfer failed: %s", libusb_error_name(r));
+            if (r == LIBUSB_ERROR_NO_DEVICE) {
+                if (!self->deviceLost_.exchange(true)) {
+                    LOGE("USB device lost while resubmitting feedback transfer");
+                }
+                self->running_.store(false);
+            } else {
+                LOGE("resubmitting feedback transfer failed: %s", libusb_error_name(r));
+            }
         }
     } else if (t->status != LIBUSB_TRANSFER_CANCELLED) {
         LOGE("feedback transfer ended with status %s", libusb_error_name(t->status));
@@ -376,10 +519,11 @@ void MoveStreamer::feedbackCallback(libusb_transfer* t) {
 }
 
 void MoveStreamer::eventLoop() {
-    // -19 is Android's urgent audio priority. Apps may not be allowed it;
-    // the result is logged either way.
+    pthread_setname_np(pthread_self(), "MoveUsbEvent");
+    // -19 is Android's urgent audio priority; fall back to -16 if restricted.
     int r = setpriority(PRIO_PROCESS, 0, -19);
-    LOGI("event thread started, setpriority(-19) = %d, nice now %d", r, getpriority(PRIO_PROCESS, 0));
+    if (r != 0) r = setpriority(PRIO_PROCESS, 0, -16);
+    LOGI("event thread started, setpriority result=%d, nice=%d", r, getpriority(PRIO_PROCESS, 0));
     while (eventRun_.load()) {
         timeval tv{0, 100000};
         libusb_handle_events_timeout_completed(ctx_, &tv, nullptr);
@@ -402,17 +546,29 @@ bool MoveStreamer::start() {
         return false;
     }
 
+    const uint32_t target = latencyCfg_.targetFillFrames(rate_);
+    targetFillFrames_.store(target, std::memory_order_relaxed);
+    ring_.reset(latencyCfg_.ringCapacityFrames);
+    dsp_.reset();
+    resampler_.reset(target);
+    fbTracker_.reset(nominalFramesPerPacket_);
+
     primed_ = false;
+    producerSeen_ = false;
+    firstProducerMs_ = 0;
+    deviceLost_ = false;
     underruns_ = 0;
     overruns_ = 0;
     packets_ = 0;
     packetErrors_ = 0;
     fbFramesPerPacketMicro_ = 0;
+    fbPackets_ = 0;
+    driftPpm_ = 0;
     fbLogBudget_ = 10;
     clock_.reset();
 
     const int outBytes = packetsPerTransfer_ * maxFramesPerPacket_ * fmt_.bytesPerFrame();
-    for (int i = 0; i < kOutTransfers; ++i) {
+    for (int i = 0; i < latencyCfg_.outTransfers; ++i) {
         libusb_transfer* t = libusb_alloc_transfer(packetsPerTransfer_);
         auto* buf = static_cast<uint8_t*>(std::calloc(1, outBytes));
         libusb_fill_iso_transfer(t, handle_, dataEp_.address, buf, outBytes, packetsPerTransfer_, outCallback,
@@ -456,7 +612,18 @@ bool MoveStreamer::start() {
             LOGE("submitting OUT transfer failed: %s", libusb_error_name(r));
         }
     }
-    LOGI("streaming started, %d transfers submitted", submitted);
+    if (submitted == 0) {
+        fail("could not submit any USB isochronous transfers");
+        running_ = false;
+        eventRun_ = false;
+        libusb_interrupt_event_handler(ctx_);
+        if (eventThread_.joinable()) eventThread_.join();
+        freeTransfers();
+        libusb_set_interface_alt_setting(handle_, alt_.interfaceNumber, 0);
+        return false;
+    }
+    LOGI("streaming started (%s latency, ring=%u, target=%u, %d transfers submitted)",
+         latencyName(latencyProfile_), latencyCfg_.ringCapacityFrames, target, submitted);
     return true;
 }
 
@@ -489,55 +656,78 @@ void MoveStreamer::stop() {
         fbTransfers_.clear();
         inFlight_ = 0;
     }
-    if (handle_) {
+    if (handle_ && !deviceLost_.load()) {
         int r = libusb_set_interface_alt_setting(handle_, alt_.interfaceNumber, 0);
         LOGI("set interface %u alt 0: %s", alt_.interfaceNumber, libusb_error_name(r));
     }
     ring_.clear();
-    LOGI("streaming stopped: packets=%lld underruns=%lld overruns=%lld packetErrors=%lld",
+    dsp_.reset();
+    LOGI("streaming stopped: packets=%lld underruns=%lld overruns=%lld packetErrors=%lld fbPackets=%lld",
          static_cast<long long>(packets_.load()), static_cast<long long>(underruns_.load()),
-         static_cast<long long>(overruns_.load()), static_cast<long long>(packetErrors_.load()));
+         static_cast<long long>(overruns_.load()), static_cast<long long>(packetErrors_.load()),
+         static_cast<long long>(fbPackets_.load()));
 }
 
 void MoveStreamer::close() {
     stop();
     std::lock_guard<std::mutex> l(mu_);
-    if (handle_) {
-        for (int iface : claimed_) libusb_release_interface(handle_, iface);
-        claimed_.clear();
-        // For a wrapped device this does not close the fd; Java owns it.
-        libusb_close(handle_);
-        handle_ = nullptr;
+    if (handle_ || ctx_) {
+        releaseHandleLocked();
         LOGI("device closed");
     }
-    if (ctx_) {
-        libusb_exit(ctx_);
-        ctx_ = nullptr;
-    }
-    rate_ = 0;
 }
 
 int MoveStreamer::write(const int16_t* interleavedStereo, int frames) {
     if (frames <= 0) return 0;
-    const int n = static_cast<int>(ring_.write(interleavedStereo, static_cast<uint32_t>(frames)));
-    if (n < frames) overruns_.fetch_add(frames - n, std::memory_order_relaxed);
-    if (n > 0) primed_.store(true, std::memory_order_relaxed);
-    return n;
+    // Stack-allocated chunk buffer so write() stays completely allocation-free.
+    constexpr int kChunkFrames = 256;
+    int16_t processed[kChunkFrames * 2];
+    int totalWritten = 0;
+    int offset = 0;
+    while (offset < frames) {
+        const int batch = std::min(kChunkFrames, frames - offset);
+        dsp_.process(interleavedStereo + 2 * offset, processed, batch);
+        const int n = static_cast<int>(ring_.write(processed, static_cast<uint32_t>(batch)));
+        totalWritten += n;
+        if (n < batch) {
+            overruns_.fetch_add(batch - n, std::memory_order_relaxed);
+        }
+        offset += batch;
+    }
+    if (totalWritten > 0) {
+        producerSeen_.store(true, std::memory_order_release);
+    }
+    return totalWritten;
 }
 
-Stats MoveStreamer::stats() const {
+Stats MoveStreamer::stats() {
     Stats s;
     s.ringFill = ring_.fill();
     s.ringCapacity = ring_.capacity();
-    s.underruns = underruns_.load();
-    s.overruns = overruns_.load();
-    s.packetsSent = packets_.load();
-    s.packetErrors = packetErrors_.load();
-    const int64_t fb = fbFramesPerPacketMicro_.load();
+    s.underruns = underruns_.load(std::memory_order_relaxed);
+    s.overruns = overruns_.load(std::memory_order_relaxed);
+    s.packetsSent = packets_.load(std::memory_order_relaxed);
+    s.packetErrors = packetErrors_.load(std::memory_order_relaxed);
+    const int64_t fb = fbFramesPerPacketMicro_.load(std::memory_order_relaxed);
     s.feedbackActive = fb > 0 ? 1 : 0;
     s.framesPerPacketMilli = fb > 0 ? fb / 1000 : static_cast<int64_t>(nominalFramesPerPacket_ * 1000);
-    s.streaming = running_.load() ? 1 : 0;
+    s.streaming = running_.load(std::memory_order_relaxed) ? 1 : 0;
     s.sampleRate = rate_;
+
+    int peakL = 0, peakR = 0;
+    bool clipped = false;
+    dsp_.consumeMeter(peakL, peakR, clipped);
+    s.peakLeftMilli = peakL;
+    s.peakRightMilli = peakR;
+    s.clipped = clipped ? 1 : 0;
+    s.driftPpm = driftPpm_.load(std::memory_order_relaxed);
+    s.targetFillFrames = targetFillFrames_.load(std::memory_order_relaxed);
+    s.deviceLost = deviceLost_.load(std::memory_order_relaxed) ? 1 : 0;
+    s.highSpeed = highSpeed_ ? 1 : 0;
+    s.channels = fmt_.channels;
+    s.bitResolution = alt_.bitResolution;
+    s.subslotBytes = fmt_.subslotBytes;
+    s.feedbackPackets = fbPackets_.load(std::memory_order_relaxed);
     return s;
 }
 
