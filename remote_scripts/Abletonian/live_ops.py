@@ -2753,6 +2753,19 @@ BROWSER_ROOTS = (
 USER_FOLDERS_ROOT = "user_folders"
 # Loading from these roots never replaces an instrument, so it needs no confirm.
 EFFECT_ROOTS = ("audio_effects", "midi_effects")
+# Items outside these roots (samples, clips, packs, user_library, current_project,
+# user_folders) may load or replace clips even on a track with no devices. Unless
+# the item has is_device=True, they need confirm=True until clip loading is
+# checked in Live.
+DEVICE_ROOTS = (
+    "audio_effects",
+    "midi_effects",
+    "instruments",
+    "sounds",
+    "drums",
+    "max_for_live",
+    "plugins",
+)
 BROWSE_DEFAULT_LIMIT = 50
 BROWSE_MAX_LIMIT = 200
 # A search stops after this many items or seconds, so it cannot hold Live's
@@ -3067,7 +3080,11 @@ def load_browser_item(song, params):
     ``item`` is a ``path`` from browse_library. The item must be loadable. If
     it is not under ``audio_effects`` or ``midi_effects`` and the track
     already has devices, ``confirm`` must be true, because loading an
-    instrument or sound replaces the current instrument. The call selects the
+    instrument or sound replaces the current instrument. An item outside
+    ``DEVICE_ROOTS`` (samples, clips, packs, user_library, current_project,
+    user_folders) that is not marked ``is_device`` also needs ``confirm``, even
+    on a track with no devices, because it may add or replace clips; this is
+    unverified in Live. The call selects the
     track (``Song.view.selected_track`` is writable), calls
     ``Browser.load_item``, and puts the earlier selection back in a
     ``finally``. All of that is unverified: not yet run in Live.
@@ -3105,6 +3122,12 @@ def load_browser_item(song, params):
             f"track '{_str(track.name)}' already has devices ({listing}). Loading "
             f"'{_str(_get(item, 'name'))}' replaces the track's current instrument if it is an "
             "instrument or a sound. Nothing was changed."
+        )
+    if root not in DEVICE_ROOTS and not bool(_get(item, "is_device", False)) and not confirm:
+        raise NeedsConfirmation(
+            f"'{shown}' is under '{root}' and is not marked as a device; loading it onto "
+            f"'{_str(track.name)}' may add or replace clips or instruments (unverified in Live). "
+            "Nothing was changed."
         )
 
     view = _get(song, "view")

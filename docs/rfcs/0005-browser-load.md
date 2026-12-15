@@ -54,7 +54,11 @@ Params: `track`, `item` (a `path` from `browse_library`), `confirm`.
 2. If the item is not under `audio_effects` or `midi_effects` and the track
    already has devices, refuse with `confirmation_required` naming the
    current devices, unless `confirm` is true. Loading an instrument or a
-   sound replaces the current instrument.
+   sound replaces the current instrument. Items that are not devices under
+   `samples`, `clips`, `packs`, `user_library`, `current_project`, or
+   `user_folders` also require `confirm` even when the track has no devices,
+   because loading them may add or replace clips. Items marked `is_device` are
+   exempt.
 3. Remember `selected_track`, select the target track, check the selection
    took, call `load_item`, and put the earlier selection back in a `finally`.
 4. Return the devices before and after. Live may finish loading a moment
