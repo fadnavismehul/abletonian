@@ -250,6 +250,20 @@ class SearchTests(BrowserTestCase):
             ["instruments/Operator", "instruments/Operator/Operator"],
         )
 
+    def test_search_walks_children_even_when_is_folder_is_false(self):
+        preset = Item("Auto Filter Preset.adv")
+        device = Item("Auto Filter", children=[preset], loadable=True, device=True)
+        device.is_folder = False
+        root = Item("Audio Effects", children=[device], loadable=False)
+        root.is_folder = False
+        self.kit.browser.audio_effects = root
+
+        result = self.browse(path="audio_effects", query="Preset")
+        self.assertEqual(
+            [i["path"] for i in result["items"]],
+            ["audio_effects/Auto Filter/Auto Filter Preset.adv"],
+        )
+
     def test_search_results_are_shallowest_first(self):
         paths = [i["path"] for i in self.browse(query="o")["items"]]
         self.assertEqual(paths, sorted(paths, key=lambda p: len(live_ops._split_path(p))))

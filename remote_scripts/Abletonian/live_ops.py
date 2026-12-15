@@ -3026,9 +3026,11 @@ def _search_browser(browser, start, start_names, query, limit):
         # The roots and the start item are containers, not matches.
         if len(names) > depth and needle in _str(_get(item, "name")).lower():
             found.append(_browser_item_payload(item, names))
-        if bool(_get(item, "is_folder", False)):
-            for child in _item_children(item):
-                queue.append((child, [*names, _str(_get(child, "name"))]))
+        # Live 12.4.17 sets is_folder=False on most roots (e.g. audio_effects,
+        # instruments) and on devices with presets (e.g. Auto Filter), yet both
+        # expose children; leaf items return an empty tuple.
+        for child in _item_children(item):
+            queue.append((child, [*names, _str(_get(child, "name"))]))
         if len(found) >= limit:
             stopped = "limit" if queue else None
             break
