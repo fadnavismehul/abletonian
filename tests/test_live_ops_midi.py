@@ -334,6 +334,42 @@ class CreateMidiClipTests(MidiTestCase):
         self.assertEqual(len(self.midi_track.arrangement_clips), before_count)
         self.assertEqual(len(self.midi_track.deleted), 1)
 
+    def test_rejects_overlap_before_calling_live_and_leaves_clips_untouched(self):
+        # A Live that would silently replace or append on overlap must never be reached.
+        calls = []
+
+        def permissive_create(start, length):
+            calls.append((start, length))
+            self.midi_track.arrangement_clips.append(MidiClip("", start, start + length))
+
+        self.midi_track.create_midi_clip = permissive_create
+        existing = list(self.midi_track.arrangement_clips)  # one clip, 0..4
+        for start, length in ((0.0, 4.0), (2.0, 4.0), (1.0, 1.0), (0.0, 8.0)):
+            with self.subTest(start=start, length=length):
+                with self.assertRaisesRegex(InvalidValue, "already has clip 'Riff'.*overlaps"):
+                    live_ops.handle(
+                        self.song,
+                        "ableton.create_midi_clip",
+                        {"track": 0, "start_beats": start, "length_beats": length},
+                    )
+                self.assertEqual(calls, [])
+                self.assertEqual(self.midi_track.arrangement_clips, existing)
+
+    def test_adjacent_clips_are_not_overlaps(self):
+        after = live_ops.handle(
+            self.song,
+            "ableton.create_midi_clip",
+            {"track": 0, "start_beats": 4.0, "length_beats": 4.0, "name": "Next"},
+        )
+        self.assertEqual(after["clip"]["name"], "Next")
+        before = live_ops.handle(
+            self.song,
+            "ableton.create_midi_clip",
+            {"track": 0, "start_beats": 8.0, "length_beats": 2.0, "name": "After"},
+        )
+        self.assertEqual(before["clip"]["name"], "After")
+        self.assertEqual(len(self.midi_track.arrangement_clips), 3)
+
     def test_batch_checks_midi_params_upfront_before_mutating(self):
         with self.assertRaisesRegex(InvalidValue, "operation 1.*length_beats"):
             live_ops.handle(

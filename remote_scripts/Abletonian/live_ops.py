@@ -3670,6 +3670,18 @@ def create_midi_clip(song, params):
             "Update Live to a newer 12.x version, or draw the clip in Live yourself.",
         )
     before = _arrangement_clips(track, kind)
+    end = start + length
+    for existing in before:
+        existing_start = float(existing.start_time)
+        existing_end = float(existing.end_time)
+        if existing_start < end and start < existing_end:
+            raise InvalidValue(
+                f"track '{_str(track.name)}' already has clip '{_str(existing.name)}' "
+                f"from beat {existing_start:g} to {existing_end:g}, which overlaps "
+                f"{start:g}..{end:g}",
+                "Pick a free beat range from list_clips, or use write_clip_notes on the "
+                "existing clip.",
+            )
     try:
         create(start, length)
     except Exception as exc:
