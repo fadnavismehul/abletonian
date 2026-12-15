@@ -6,6 +6,8 @@ from abletonian.adapters.base import (
     AdapterResponseError,
     AdapterUnavailable,
     Batch,
+    BrowseQuery,
+    BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
     ClipQuery,
@@ -445,6 +447,51 @@ class ClipWireTests(unittest.TestCase):
                 ("ableton.set_clip_gain", {"track": "Bass", "clip": "Intro", "gain_db": -6.0}),
             ],
         )
+
+
+class BrowserWireTests(unittest.TestCase):
+    def test_browse_and_load(self) -> None:
+        bridge = RecordingBridge()
+        adapter = RemoteScriptAdapter(bridge)
+
+        adapter.browse_library(BrowseQuery())
+        adapter.browse_library(BrowseQuery(path="sounds/Brass", query="trum", limit=10))
+        adapter.load_browser_item(BrowserLoad(track="Kick", item="sounds/Pads/Warm Pad"))
+        adapter.load_browser_item(BrowserLoad(track=2, item="drums/808 Core Kit", confirm=True))
+
+        self.assertEqual(
+            bridge.calls,
+            [
+                ("ableton.browse_library", {"limit": 50}),
+                (
+                    "ableton.browse_library",
+                    {"path": "sounds/Brass", "query": "trum", "limit": 10},
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": "Kick", "item": "sounds/Pads/Warm Pad", "confirm": False},
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": 2, "item": "drums/808 Core Kit", "confirm": True},
+                ),
+            ],
+        )
+
+    def test_bad_limits_are_refused_before_sending(self) -> None:
+        for limit in (0, 201, True, 2.5):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                BrowseQuery(limit=limit)  # type: ignore[arg-type]
+
+    def test_the_fake_adapter_cannot_browse(self) -> None:
+        from abletonian.adapters.base import UnsupportedOperation
+        from abletonian.adapters.fake import FakeAbletonAdapter, FakeAbletonState
+
+        fake = FakeAbletonAdapter(FakeAbletonState(live_version="12.4.16", tracks=()))
+        with self.assertRaises(UnsupportedOperation):
+            fake.browse_library(BrowseQuery())
+        with self.assertRaises(UnsupportedOperation):
+            fake.load_browser_item(BrowserLoad(track=0, item="x/y"))
 
 
 if __name__ == "__main__":

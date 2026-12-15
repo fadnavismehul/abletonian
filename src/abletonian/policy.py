@@ -110,6 +110,7 @@ _OPERATIONS = (
     Operation("list_devices", SafetyClass.READ_ONLY, "list_devices"),
     Operation("get_device", SafetyClass.READ_ONLY, "get_device"),
     Operation("list_clips", SafetyClass.READ_ONLY, "list_clips"),
+    Operation("browse_library", SafetyClass.READ_ONLY, "browse_library"),
     Operation("get_selected_rack_macros", SafetyClass.READ_ONLY, "read_rack_macros"),
     Operation("plan_drum_rack_extraction", SafetyClass.READ_ONLY, "plan_drum_rack_extraction"),
     # The first realtime read: samples meters over seconds of playback.
@@ -143,6 +144,9 @@ _OPERATIONS = (
         "set_device_sidechain", SafetyClass.TRANSFORMATIVE, "set_device_sidechain", repeatable=True
     ),
     Operation("set_clip_gain", SafetyClass.TRANSFORMATIVE, "set_clip_gain", repeatable=True),
+    # Loading can replace a track's instrument; the Remote Script asks for
+    # confirm=true in that case (it alone knows what is on the track).
+    Operation("load_browser_item", SafetyClass.TRANSFORMATIVE, "load_browser_item"),
     Operation("insert_device", SafetyClass.ADDITIVE, "insert_device"),
     Operation("create_return_track", SafetyClass.ADDITIVE, "create_return_track"),
     Operation("create_track", SafetyClass.ADDITIVE, "create_track"),

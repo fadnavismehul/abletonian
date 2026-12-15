@@ -11,6 +11,8 @@ from abletonian.adapters.base import (
     AdapterHealth,
     AdapterRefused,
     Batch,
+    BrowseQuery,
+    BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
     ClipQuery,
@@ -308,6 +310,12 @@ class FakeAbletonAdapter:
 
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]:
         raise UnsupportedOperation(ClipGainChange.OPERATION)
+
+    def browse_library(self, query: BrowseQuery) -> dict[str, Any]:
+        raise UnsupportedOperation(BrowseQuery.OPERATION)
+
+    def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
+        raise UnsupportedOperation(BrowserLoad.OPERATION)
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]:
         raise UnsupportedOperation(Batch.OPERATION)

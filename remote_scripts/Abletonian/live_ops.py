@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import math
 import re
+import time
+from collections import deque
 
 # Live's API names some parameters differently from the device UI.
 PARAMETER_ALIASES = {
@@ -26,6 +28,9 @@ MAX_RACK_MACROS = 16
 # Racks inside racks are listed this deep; deeper chains are marked truncated.
 # list_devices' max_depth can lower it (issue #42).
 MAX_RACK_DEPTH = 4
+# get_device returns every parameter in full up to this many; above it, with
+# no name filter, each parameter is shortened (Operator has about 250).
+MAX_FULL_PARAMETERS = 40
 
 BATCHABLE_METHODS = (
     "ableton.set_device_parameter",
@@ -41,6 +46,10 @@ BATCHABLE_METHODS = (
     "ableton.set_device_sidechain",
     "ableton.set_clip_gain",
 )
+
+
+# Mutating methods that run in one undo step but are not allowed in a batch.
+UNDO_STEP_METHODS = ("ableton.load_browser_item",)
 
 
 class LiveOpsError(RuntimeError):
@@ -101,7 +110,9 @@ def handle(song, method, params):
     handler = _HANDLERS.get(method)
     if handler is None:
         return None
-    if method in BATCHABLE_METHODS and not _is_delete_preview(method, params):
+    if method in UNDO_STEP_METHODS or (
+        method in BATCHABLE_METHODS and not _is_delete_preview(method, params)
+    ):
         return _in_undo_step(song, lambda: handler(song, params))
     return handler(song, params)
 
@@ -242,6 +253,13 @@ def get_device(song, params):
     max/is_quantized/value_items and RackDevice.chains/return_chains with
     Chain.devices (Cycling '74 LOM docs; all already used by list_devices
     and get_selected_rack_macros). Not yet run in Live.
+
+    Without a ``parameters`` filter, a device with more than
+    ``MAX_FULL_PARAMETERS`` parameters is returned in a short form (index,
+    name, value and display only) with ``parameters_compact`` true and a
+    ``note``, because the full form of Operator was 60,784 characters and the
+    MCP client rejected it. With a filter, or with that many parameters or
+    fewer, the full form is returned.
     """
 
     kind, index, track = resolve_track(song, _required(params, "track"))
@@ -267,9 +285,26 @@ def get_device(song, params):
         if return_chains:
             payload["return_chains"] = _chain_summaries(return_chains)
     payload["parameter_count"] = len(parameters)
-    payload["parameters"] = [
-        {"index": i, **_param_payload(parameter, original_name=True)} for i, parameter in selected
-    ]
+    if wanted is None and len(parameters) > MAX_FULL_PARAMETERS:
+        payload["parameters"] = [
+            {
+                "index": i,
+                "name": _str(parameter.name),
+                **_param_payload(parameter, compact=True),
+            }
+            for i, parameter in selected
+        ]
+        payload["parameters_compact"] = True
+        payload["note"] = (
+            f"This device has {len(parameters)} parameters, so each is shown as index, name, "
+            "value and display only. Pass parameters (a name or a list of names) to get "
+            "ranges and options for the ones you need."
+        )
+    else:
+        payload["parameters"] = [
+            {"index": i, **_param_payload(parameter, original_name=True)}
+            for i, parameter in selected
+        ]
     return {"track": _track_ref_payload(kind, index, track), "device": payload}
 
 
@@ -750,7 +785,8 @@ def insert_device(song, params):
         raise NotFound(
             f"Live could not insert '{device_name}': {exc}",
             "Use the name of one of Live's own devices as its browser shows it, for example "
-            "'EQ Eight' or 'Utility'. Third-party plugins cannot be inserted yet.",
+            "'EQ Eight' or 'Utility'. For presets, racks, samples and third-party plugins, "
+            "find the item with browse_library and use load_browser_item.",
         ) from exc
     devices = _tuple(track.devices)
     if len(devices) != count_before + 1:
@@ -2685,6 +2721,509 @@ def _check_probe(probe):
         )
 
 
+# Browser (RFC 0005, issue #51) ----------------------------------------------
+#
+# ableton.browse_library reads Live's browser tree. ableton.load_browser_item
+# loads one item onto a track. Live Object Model properties used (Cycling '74
+# LOM docs, Application.browser and BrowserItem; wording recalled, not
+# checked against them for this change, and NOT YET RUN IN LIVE):
+# - Application.browser: the Browser object.
+# - Browser.instruments, sounds, drums, audio_effects, midi_effects,
+#   max_for_live, plugins, clips, samples, packs, user_library,
+#   current_project: root BrowserItems. Browser.user_folders: a list of them.
+# - BrowserItem.name, uri, is_folder, is_device, is_loadable, children.
+#   ``iter_children`` is used only when ``children`` is missing.
+# - Browser.load_item(item): loads onto Song.view.selected_track.
+# - Song.view.selected_track: read and write.
+
+BROWSER_ROOTS = (
+    "instruments",
+    "sounds",
+    "drums",
+    "audio_effects",
+    "midi_effects",
+    "max_for_live",
+    "plugins",
+    "clips",
+    "samples",
+    "packs",
+    "user_library",
+    "current_project",
+)
+USER_FOLDERS_ROOT = "user_folders"
+# Loading from these roots never replaces an instrument, so it needs no confirm.
+EFFECT_ROOTS = ("audio_effects", "midi_effects")
+# Items outside these roots (samples, clips, packs, user_library, current_project,
+# user_folders) may load or replace clips even on a track with no devices. Unless
+# the item has is_device=True, they need confirm=True until clip loading is
+# checked in Live.
+DEVICE_ROOTS = (
+    "audio_effects",
+    "midi_effects",
+    "instruments",
+    "sounds",
+    "drums",
+    "max_for_live",
+    "plugins",
+)
+BROWSE_DEFAULT_LIMIT = 50
+BROWSE_MAX_LIMIT = 200
+# A search stops after this many items or seconds, so it cannot hold Live's
+# main thread for long (a guess at safe numbers; not measured in Live).
+BROWSE_MAX_VISITS = 5000
+BROWSE_MAX_SECONDS = 2.0
+MAX_LISTED_CHOICES = 40
+BROWSER_HINT = (
+    "Use browse_library to list a folder (or search by name), then pass an item's "
+    "'path' exactly as shown."
+)
+
+# Tests replace these. The provider returns Live's Application object.
+_application_provider = None
+_browse_clock = None
+
+
+def _application():
+    """Live's Application object; ``import Live`` happens here, not at module load."""
+
+    if _application_provider is not None:
+        return _application_provider()
+    try:
+        import Live  # only exists inside Live
+
+        return Live.Application.get_application()
+    except Exception as exc:
+        raise NotSupported(
+            f"the Live application object is not available to this script ({exc})",
+            "Reinstall the Remote Script and restart Live.",
+        ) from exc
+
+
+def _browser():
+    browser = _get(_application(), "browser")
+    if browser is None:
+        raise NotSupported(
+            "this version of Live does not expose its browser to scripts",
+            "Load the item in Live yourself.",
+        )
+    return browser
+
+
+class _UserFolders:
+    """A stand-in folder holding ``Browser.user_folders``, which is a plain list."""
+
+    name = "User Folders"
+    uri = None
+    is_folder = True
+    is_device = False
+    is_loadable = False
+
+    def __init__(self, folders):
+        self.children = tuple(folders)
+
+
+def _root_items(browser):
+    """``[(key, item)]`` for the roots this Live exposes, in a fixed order."""
+
+    roots = []
+    for key in BROWSER_ROOTS:
+        item = _get(browser, key)
+        if item is not None:
+            roots.append((key, item))
+    folders = _tuple(_get(browser, USER_FOLDERS_ROOT))
+    if folders:
+        roots.append((USER_FOLDERS_ROOT, _UserFolders(folders)))
+    return roots
+
+
+def _item_children(item):
+    children = _get(item, "children")
+    if children is None:
+        iterate = _get(item, "iter_children")
+        if iterate is not None:
+            try:
+                children = iterate() if callable(iterate) else iterate
+            except Exception:
+                children = None
+    return _tuple(children)
+
+
+def _escape_segment(name):
+    return name.replace("\\", "\\\\").replace("/", "\\/")
+
+
+def _split_path(path):
+    """Split a browser path on "/", where ``\\/`` is a "/" inside a name."""
+
+    segments = []
+    current = []
+    chars = iter(path)
+    for char in chars:
+        if char == "\\":
+            current.append(next(chars, "\\"))
+        elif char == "/":
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    segments.append("".join(current))
+    return [segment.strip() for segment in segments if segment.strip()]
+
+
+def _join_path(names):
+    return "/".join(_escape_segment(name) for name in names)
+
+
+def _root_key(text):
+    return re.sub(r"[\s\-]+", "_", text.strip().lower())
+
+
+def _some(names):
+    names = [name for name in names]
+    shown = ", ".join(names[:MAX_LISTED_CHOICES]) or "(none)"
+    if len(names) > MAX_LISTED_CHOICES:
+        shown += f", and {len(names) - MAX_LISTED_CHOICES} more"
+    return shown
+
+
+def _resolve_browser_path(browser, path):
+    """Return ``(key, item, names)`` for a path; ``names`` are the child names after the root."""
+
+    segments = _split_path(path)
+    if not segments:
+        raise InvalidValue("the browser path is empty", BROWSER_HINT)
+    roots = _root_items(browser)
+    wanted = _root_key(segments[0])
+    match = next((root for root in roots if root[0] == wanted), None)
+    if match is None:
+        match = next(
+            (root for root in roots if _str(_get(root[1], "name")).lower() == segments[0].lower()),
+            None,
+        )
+    if match is None:
+        raise NotFound(
+            f"no browser root '{segments[0]}'. Roots: {_some(key for key, _ in roots)}",
+            BROWSER_HINT,
+        )
+    key, item = match
+    names = []
+    for segment in segments[1:]:
+        children = _item_children(item)
+        found = [c for c in children if _str(_get(c, "name")) == segment]
+        if not found:
+            found = [c for c in children if _str(_get(c, "name")).lower() == segment.lower()]
+        if not found:
+            where = _join_path([key, *names])
+            raise NotFound(
+                f"no item '{segment}' in '{where}'. Choices: "
+                f"{_some(_str(_get(c, 'name')) for c in children)}",
+                BROWSER_HINT,
+            )
+        # Duplicate names in one folder cannot be told apart by a path; the
+        # first one is taken.
+        item = found[0]
+        names.append(_str(_get(item, "name")))
+    return key, item, names
+
+
+def _browser_item_payload(item, names):
+    uri = _get(item, "uri")
+    return {
+        "name": _str(_get(item, "name")),
+        "path": _join_path(names),
+        "is_folder": bool(_get(item, "is_folder", False)),
+        "is_loadable": bool(_get(item, "is_loadable", False)),
+        "is_device": bool(_get(item, "is_device", False)),
+        "uri": None if uri is None else _str(uri),
+    }
+
+
+def _browse_limit(params):
+    limit = params.get("limit")
+    if limit is None:
+        return BROWSE_DEFAULT_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= BROWSE_MAX_LIMIT:
+        raise InvalidValue(f"limit must be a whole number from 1 to {BROWSE_MAX_LIMIT}")
+    return limit
+
+
+def _optional_text(params, key):
+    value = params.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidValue(f"{key} must be non-empty text")
+    return value.strip()
+
+
+def browse_library(song, params):
+    """List or search Live's browser. Read-only: never changes the Set or the selection.
+
+    ``path`` is a root key (``instruments``, ``sounds``, ``drums``,
+    ``audio_effects``, ``midi_effects``, ``max_for_live``, ``plugins``,
+    ``clips``, ``samples``, ``packs``, ``user_library``, ``current_project``,
+    ``user_folders``) followed by child names, joined with "/". Without
+    ``query`` it lists the direct children of the path, or the roots. With
+    ``query`` it searches item names (case-insensitive substring) under the
+    path, or under every root, breadth first, and stops after
+    ``BROWSE_MAX_VISITS`` items or ``BROWSE_MAX_SECONDS`` seconds.
+    Reads Application.browser, the root items above, and
+    BrowserItem.name/uri/is_folder/is_device/is_loadable/children. Not yet
+    run in Live.
+    """
+
+    limit = _browse_limit(params)
+    path = _optional_text(params, "path")
+    query = _optional_text(params, "query")
+    browser = _browser()
+    if path is None:
+        start_key, start, start_names = None, None, []
+    else:
+        start_key, start, start_names = _resolve_browser_path(browser, path)
+        start_names = [start_key, *start_names]
+    if query is None:
+        return _list_browser(browser, start, start_names, limit)
+    return _search_browser(browser, start, start_names, query, limit)
+
+
+def _list_browser(browser, start, start_names, limit):
+    if start is None:
+        entries = [(key, item, [key]) for key, item in _root_items(browser)]
+    else:
+        entries = [
+            (None, child, [*start_names, _str(_get(child, "name"))])
+            for child in _item_children(start)
+        ]
+    result = {
+        "path": _join_path(start_names),
+        "items": [_browser_item_payload(item, names) for _key, item, names in entries[:limit]],
+        "count": min(len(entries), limit),
+        "total_count": len(entries),
+        "truncated": len(entries) > limit,
+    }
+    if start is not None:
+        result["item"] = _browser_item_payload(start, start_names)
+        if not entries:
+            result["note"] = "This item has no children."
+    if result["truncated"]:
+        result["note"] = (
+            f"Showing {limit} of {len(entries)} items. Search with query, or raise limit "
+            f"(at most {BROWSE_MAX_LIMIT})."
+        )
+    return result
+
+
+def _search_browser(browser, start, start_names, query, limit):
+    clock = _browse_clock or time.monotonic
+    deadline = clock() + BROWSE_MAX_SECONDS
+    needle = query.lower()
+    if start is None:
+        queue = deque((item, [key]) for key, item in _root_items(browser))
+        scope = "every browser root"
+    else:
+        queue = deque([(start, start_names)])
+        scope = f"'{_join_path(start_names)}'"
+    depth = len(start_names) if start is not None else 1
+    found = []
+    visits = 0
+    stopped = None
+    while queue:
+        if visits >= BROWSE_MAX_VISITS:
+            stopped = "visits"
+            break
+        if clock() >= deadline:
+            stopped = "time"
+            break
+        item, names = queue.popleft()
+        visits += 1
+        # The roots and the start item are containers, not matches.
+        if len(names) > depth and needle in _str(_get(item, "name")).lower():
+            found.append(_browser_item_payload(item, names))
+        # Live 12.4.17 sets is_folder=False on most roots (e.g. audio_effects,
+        # instruments) and on devices with presets (e.g. Auto Filter), yet both
+        # expose children; leaf items return an empty tuple.
+        for child in _item_children(item):
+            queue.append((child, [*names, _str(_get(child, "name"))]))
+        if len(found) >= limit:
+            stopped = "limit" if queue else None
+            break
+    result = {
+        "query": query,
+        "path": _join_path(start_names),
+        "items": found,
+        "count": len(found),
+        "visited": visits,
+        "truncated": stopped is not None,
+    }
+    if stopped == "limit":
+        result["note"] = (
+            f"Stopped at {limit} matches in {scope}. Give a narrower path, a more specific "
+            f"query, or raise limit (at most {BROWSE_MAX_LIMIT})."
+        )
+    elif stopped is not None:
+        reason = (
+            f"{BROWSE_MAX_VISITS} items"
+            if stopped == "visits"
+            else f"{BROWSE_MAX_SECONDS:g} seconds"
+        )
+        result["note"] = (
+            f"The search of {scope} stopped after {reason} to keep Live responsive, so "
+            "there may be more matches. Narrow it by giving a path such as "
+            "'user_library' or 'sounds/Brass'."
+        )
+    return result
+
+
+def load_browser_item(song, params):
+    """Load a browser item onto a track. Transformative: one undo step, not batchable.
+
+    ``item`` is a ``path`` from browse_library. The item must be loadable. If
+    it is not under ``audio_effects`` or ``midi_effects`` and the track
+    already has devices, ``confirm`` must be true, because loading an
+    instrument or sound replaces the current instrument. An item outside
+    ``DEVICE_ROOTS`` (samples, clips, packs, user_library, current_project,
+    user_folders) that is not marked ``is_device`` also needs ``confirm``, even
+    on a track with no devices, because it may add or replace clips; this is
+    unverified in Live. The call selects the
+    track (``Song.view.selected_track`` is writable), calls
+    ``Browser.load_item``, and puts the earlier selection back in a
+    ``finally``. All of that is unverified: not yet run in Live.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    item_path = _required(params, "item")
+    if not isinstance(item_path, str):
+        raise InvalidValue("item must be a path from browse_library", BROWSER_HINT)
+    confirm = params.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise InvalidValue("confirm must be true or false")
+    browser = _browser()
+    root, item, names = _resolve_browser_path(browser, item_path)
+    names = [root, *names]
+    shown = _join_path(names)
+    if not names[1:]:
+        raise InvalidValue(
+            f"'{shown}' is a browser root, not an item that can be loaded",
+            "Browse into it with browse_library and pick an item with is_loadable true.",
+        )
+    if not bool(_get(item, "is_loadable", False)):
+        children = [_str(_get(child, "name")) for child in _item_children(item)]
+        if children:
+            raise InvalidValue(
+                f"'{shown}' cannot be loaded itself; it holds: {_some(children)}",
+                BROWSER_HINT,
+            )
+        raise InvalidValue(f"'{shown}' cannot be loaded onto a track", BROWSER_HINT)
+
+    before = _device_names(track)
+    if root not in EFFECT_ROOTS and before and not confirm:
+        listing = ", ".join(entry["name"] for entry in before)
+        raise NeedsConfirmation(
+            f"track '{_str(track.name)}' already has devices ({listing}). Loading "
+            f"'{_str(_get(item, 'name'))}' replaces the track's current instrument if it is an "
+            "instrument or a sound. Nothing was changed."
+        )
+    if root not in DEVICE_ROOTS and not bool(_get(item, "is_device", False)) and not confirm:
+        raise NeedsConfirmation(
+            f"'{shown}' is under '{root}' and is not marked as a device; loading it onto "
+            f"'{_str(track.name)}' may add or replace clips or instruments (unverified in Live). "
+            "Nothing was changed."
+        )
+
+    view = _get(song, "view")
+    if view is None:
+        raise NotSupported(
+            "this version of Live does not expose the song view, which loading needs",
+            "Load the item in Live yourself.",
+        )
+    previous = _get(view, "selected_track")
+    load_error = None
+    try:
+        view.selected_track = track
+        if not _is_selected(view, track):
+            raise LiveOpsError(
+                f"Live did not select track '{_str(track.name)}', so nothing was loaded"
+            )
+        browser.load_item(item)
+    except Exception as exc:
+        load_error = exc
+    finally:
+        restore_error = _restore_selection(view, previous)
+    if load_error is not None:
+        message = f"Live could not load '{shown}' onto '{_str(track.name)}': {load_error}"
+        if restore_error:
+            message += f". {restore_error}"
+        raise LiveOpsError(
+            message, "Check the track in Live, or load the item there yourself."
+        ) from load_error
+
+    after = _device_names(track)
+    result = {
+        "track": _track_ref_payload(kind, index, track),
+        "item": {"name": _str(_get(item, "name")), "path": shown},
+        "devices_before": before,
+        "devices_after": after,
+        "note": (
+            "Live may finish loading a moment later. Call list_devices on this track to "
+            "confirm what is there."
+        ),
+    }
+    if [(d["name"], d["class_name"]) for d in before] == [
+        (d["name"], d["class_name"]) for d in after
+    ]:
+        result["warning"] = (
+            "No visible change to the track's devices yet. The load may still be in "
+            "progress, or Live may have loaded nothing (for example an instrument on an "
+            "audio track). Check with list_devices."
+        )
+    if restore_error:
+        result["warning_selection"] = restore_error
+    return result
+
+
+def _device_names(track):
+    return [
+        {
+            "index": i,
+            "name": _str(_get(device, "name")),
+            "class_name": _str(_get(device, "class_name", "")),
+        }
+        for i, device in enumerate(_tuple(_get(track, "devices", ())))
+    ]
+
+
+def _is_selected(view, track):
+    """Whether ``view.selected_track`` is ``track``.
+
+    Compares Live identity. If Live gives no identity on either side, falls
+    back to the track name, which is a weaker check.
+    """
+
+    selected = _get(view, "selected_track")
+    if selected is None:
+        return False
+    if _same(selected, track):
+        return True
+    if _get(selected, "_live_ptr") is not None and _get(track, "_live_ptr") is not None:
+        return False
+    return _str(_get(selected, "name")) == _str(_get(track, "name"))
+
+
+def _restore_selection(view, previous):
+    """Put the earlier selection back. Returns a message if that failed, else None."""
+
+    if previous is None:
+        return None
+    try:
+        view.selected_track = previous
+    except Exception as exc:
+        return (
+            f"Putting the earlier track selection back failed ({exc}), so the track "
+            "selected in Live may have changed."
+        )
+    return None
+
+
 # Helpers ------------------------------------------------------------------
 
 
@@ -2914,6 +3453,8 @@ _HANDLERS = {
     "ableton.set_device_sidechain": set_device_sidechain,
     "ableton.list_clips": list_clips,
     "ableton.set_clip_gain": set_clip_gain,
+    "ableton.browse_library": browse_library,
+    "ableton.load_browser_item": load_browser_item,
     "ableton.batch": batch,
     "ableton.undo": undo,
 }

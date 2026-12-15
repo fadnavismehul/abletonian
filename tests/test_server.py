@@ -503,6 +503,81 @@ class SidechainToolTests(unittest.TestCase):
         self.assertEqual(bridge.requests, [("ableton.batch", {"operations": operations})])
 
 
+class BrowserToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bridge = PassthroughBridge()
+        self.mcp = build_mcp(AbletonianConfig(), bridge=self.bridge)
+
+    def test_annotations(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        self.assertTrue(tools["browse_library"].annotations.read_only_hint)
+        self.assertFalse(tools["load_browser_item"].annotations.read_only_hint)
+        self.assertIn("Read-only", tools["browse_library"].description)
+        self.assertIn("confirm", tools["load_browser_item"].description)
+        self.assertIn("insert_device", tools["load_browser_item"].description)
+
+    def test_browse_reaches_the_bridge(self) -> None:
+        asyncio.run(self.mcp.call_tool("browse_library", {}))
+        asyncio.run(
+            self.mcp.call_tool("browse_library", {"path": "drums", "query": "kit", "limit": 5})
+        )
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.browse_library", {"limit": 50}),
+                ("ableton.browse_library", {"path": "drums", "query": "kit", "limit": 5}),
+            ],
+        )
+
+    def test_browse_rejects_a_bad_limit_before_the_bridge(self) -> None:
+        result = asyncio.run(self.mcp.call_tool("browse_library", {"limit": 500}))
+        self.assertIn("Nothing was read", result.content[0].text)  # type: ignore[attr-defined]
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_load_sends_a_real_boolean_confirm_only(self) -> None:
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item", {"track": "Kick", "item": "sounds/Pads/Warm Pad"}
+            )
+        )
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item",
+                {"track": 0, "item": "sounds/Pads/Warm Pad", "confirm": True},
+            )
+        )
+        try:
+            asyncio.run(
+                self.mcp.call_tool(
+                    "load_browser_item",
+                    {"track": 0, "item": "sounds/Pads/Warm Pad", "confirm": "true"},
+                )
+            )
+        except Exception:  # noqa: BLE001 - a validation error is an acceptable refusal
+            pass
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                (
+                    "ableton.load_browser_item",
+                    {"track": "Kick", "item": "sounds/Pads/Warm Pad", "confirm": False},
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": 0, "item": "sounds/Pads/Warm Pad", "confirm": True},
+                ),
+            ],
+        )
+
+    def test_load_cannot_be_batched(self) -> None:
+        operations = [
+            {"method": "ableton.load_browser_item", "params": {"track": 0, "item": "a/b"}}
+        ]
+        result = asyncio.run(self.mcp.call_tool("apply_batch", {"operations": operations}))
+        self.assertIn("unsupported method", result.content[0].text)  # type: ignore[attr-defined]
+        self.assertEqual(self.bridge.requests, [])
+
+
 class ClipToolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.bridge = PassthroughBridge()

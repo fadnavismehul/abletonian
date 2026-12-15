@@ -14,6 +14,8 @@ from abletonian.adapters.base import (
     AdapterError,
     AdapterResponseError,
     Batch,
+    BrowseQuery,
+    BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
     ClipQuery,
@@ -342,6 +344,13 @@ def build_mcp(
         name contains it (case-insensitive), or any of a list of names; omit it
         for all of them. Use this to check one value before or after setting
         it. Rack chains are listed by name and device count only.
+
+        A device with more than 40 parameters (Operator has about 250) is too
+        large to return in full, so when you give no parameters filter it
+        comes back in a short form: each parameter has only index, name, value
+        and display, and the result says "parameters_compact": true. Pass
+        parameters (a name or a list of names) to get min/max ranges and
+        options for just the ones you need.
         """
 
         wanted = tuple(parameters) if isinstance(parameters, list) else parameters
@@ -374,6 +383,65 @@ def build_mcp(
         """
 
         return send("set_clip_gain", ClipGainChange(track=track, clip=clip, gain_db=gain_db))
+
+    @mcp.tool(annotations=_op("browse_library"))
+    def browse_library(
+        path: str | None = None, query: str | None = None, limit: int = 50
+    ) -> str:
+        """Look through Live's browser (instruments, sounds, drums, audio and
+        MIDI effects, Max for Live, plugins, clips, samples, packs, the user
+        library, the project folder and user folders) to find something to
+        load. Read-only: never changes the Live Set or what is selected.
+
+        With no arguments it lists the top-level folders. path opens one: a
+        folder name followed by sub-folders joined with "/", for example
+        "drums", "sounds/Brass" or "user_library/Presets" ("Audio Effects"
+        works for audio_effects). With query it searches item names under
+        path (or everywhere if there is no path) for that text, ignoring
+        case; the search stops after 5,000 items or 2 seconds and says so
+        ("truncated": true), so give a path to search a smaller area.
+        limit is how many items to return (default 50, at most 200).
+
+        Each item has name, path, is_folder, is_loadable, is_device and uri.
+        Pass an item's path, exactly as shown, to load_browser_item. Only
+        items with is_loadable true can be loaded.
+        """
+
+        try:
+            request = BrowseQuery(path=path, query=query, limit=limit)
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was read."
+        return send("browse_library", request)
+
+    @mcp.tool(annotations=_op("load_browser_item"))
+    def load_browser_item(track: int | str, item: str, confirm: StrictBool = False) -> str:
+        """Load an item from Live's browser onto a track: a preset, an
+        instrument or effect rack, a sample, or a third-party plugin (VST or
+        AU). Use insert_device to add one of Live's own devices by name; use
+        this for everything else. Changes the Live Set; one Live undo step.
+
+        Find the item first with browse_library (browse or search), then pass
+        its path exactly as shown as item. The item must have is_loadable
+        true. If a track already has devices and the item is an instrument or
+        sound (anything outside Audio Effects and MIDI Effects), loading
+        replaces the track's current instrument, so it is refused until you
+        pass confirm=true; the refusal names the current devices. Show the
+        user what would be replaced and set confirm=true only if they agree.
+        On a track with no devices, or when loading an effect, no confirm is
+        needed. Live's Undo brings the old instrument back.
+
+        Items that are not devices and sit outside the device roots (samples,
+        clips, packs, user_library, current_project, user_folders) also need
+        confirm=true, even on a track with no devices, because loading them
+        may add or replace clips. Items marked is_device are exempt.
+
+        The result lists the track's devices before and after. Live may finish
+        loading a moment after this returns, so call list_devices to confirm;
+        a warning says when nothing visible changed yet. The track you name
+        is selected only for the load; the earlier selection is put back.
+        """
+
+        return send("load_browser_item", BrowserLoad(track=track, item=item, confirm=confirm))
 
     @mcp.tool(annotations=_op("read_levels"))
     def read_levels(
