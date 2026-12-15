@@ -155,6 +155,8 @@ _OPERATIONS = (
         "set_device_sidechain", SafetyClass.TRANSFORMATIVE, "set_device_sidechain", repeatable=True
     ),
     Operation("set_clip_gain", SafetyClass.TRANSFORMATIVE, "set_clip_gain", repeatable=True),
+    Operation("set_clip_color", SafetyClass.TRANSFORMATIVE, "set_clip_color", repeatable=True),
+    Operation("set_clip_name", SafetyClass.TRANSFORMATIVE, "set_clip_name", repeatable=True),
     # Loading can replace a track's instrument; the Remote Script asks for
     # confirm=true in that case (it alone knows what is on the track).
     Operation("load_browser_item", SafetyClass.TRANSFORMATIVE, "load_browser_item"),
@@ -182,6 +184,12 @@ _OPERATIONS = (
         SafetyClass.ADDITIVE,
         "execute_drum_rack_extraction",
         refuse_without_confirm=_drum_rack_confirm,
+    ),
+    Operation(
+        "reload_remote_script",
+        SafetyClass.ADDITIVE,
+        "reload_remote_script",
+        repeatable=True,
     ),
 )
 

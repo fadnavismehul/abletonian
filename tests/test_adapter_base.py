@@ -5,7 +5,9 @@ from abletonian.adapters.base import (
     AdapterRefused,
     AdapterResponseError,
     Batch,
+    ClipColorChange,
     ClipGainChange,
+    ClipNameChange,
     ClipNotesQuery,
     ClipNotesWrite,
     DawAdapter,
@@ -93,6 +95,57 @@ class ClipGainChangeTests(unittest.TestCase):
                 ClipGainChange(track=1, clip=0, gain_db=bad)  # type: ignore[arg-type]
         self.assertEqual(ClipGainChange(track=1, clip=0, gain_db=-3).gain_db, -3)
         self.assertEqual(ClipGainChange(track=1, clip=0, gain_db="-3 dB").gain_db, "-3 dB")
+
+
+class ClipColorChangeTests(unittest.TestCase):
+    def test_needs_one_clip_choice_and_one_color_choice(self) -> None:
+        for bad in (
+            {},
+            {"clip": 0},
+            {"clip": True, "color_index": 1},
+            {"clip": [0], "color_index": 1},
+            {"clip": 0, "all": True, "color_index": 1},
+            {"clip": 0, "color_index": 1, "color": "#FF0000"},
+            {"all": True, "match_track": True, "color_index": 1},
+            {"clip": 0, "color_index": True},
+            {"clip": 0, "match_track": False},
+            {"clip": 0, "color": "red"},
+            {"clip": 0, "color": "FF0000"},
+            {"clip": 0, "color": "#12345"},
+            {"clip": 0, "color": "#GGGGGG"},
+            {"clip": 0, "color": 123},
+            {"clip": 0, "color": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ClipColorChange(track=1, **bad)  # type: ignore[arg-type]
+        self.assertEqual(
+            ClipColorChange(track=1, all=True, match_track=True).params(),
+            {"track": 1, "all": True, "match_track": True},
+        )
+        self.assertEqual(
+            ClipColorChange(track="Bass", clip="#2", color="#FF0000").params(),
+            {"track": "Bass", "clip": "#2", "color": "#FF0000"},
+        )
+
+
+class ClipNameChangeTests(unittest.TestCase):
+    def test_validates_clip_and_name(self) -> None:
+        for bad in (
+            {"clip": True, "name": "Intro"},
+            {"clip": [0], "name": "Intro"},
+            {"clip": 0, "name": 3},
+            {"clip": 0, "name": None},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ClipNameChange(track=1, **bad)  # type: ignore[arg-type]
+        self.assertEqual(
+            ClipNameChange(track="Bass", clip=0, name="Intro").params(),
+            {"track": "Bass", "clip": 0, "name": "Intro"},
+        )
+        self.assertEqual(
+            ClipNameChange(track=1, clip="#2", name="").params(),
+            {"track": 1, "clip": "#2", "name": ""},
+        )
 
 
 class MidiRequestTests(unittest.TestCase):

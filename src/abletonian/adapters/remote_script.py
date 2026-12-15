@@ -18,7 +18,9 @@ from abletonian.adapters.base import (
     BrowseQuery,
     BrowserLoad,
     ChainPropertiesChange,
+    ClipColorChange,
     ClipGainChange,
+    ClipNameChange,
     ClipNotesQuery,
     ClipNotesWrite,
     ClipQuery,
@@ -102,6 +104,14 @@ class RemoteScriptAdapter:
         """Drop the remembered health, for example after Live restarted."""
 
         self._health = None
+
+    def reload_remote_script(self) -> dict[str, Any]:
+        """Ask the Remote Script to reload live_ops.py. Forgets health,
+        since the capabilities may have changed."""
+
+        result = self._call("daw.reload", {})
+        self._health = None
+        return result
 
     # Read-only.
 
@@ -200,6 +210,12 @@ class RemoteScriptAdapter:
         return self._send(change)
 
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]:
+        return self._send(change)
+
+    def set_clip_color(self, change: ClipColorChange) -> dict[str, Any]:
+        return self._send(change)
+
+    def set_clip_name(self, change: ClipNameChange) -> dict[str, Any]:
         return self._send(change)
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:

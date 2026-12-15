@@ -35,6 +35,8 @@ TOOL_OPERATIONS = {
     "get_device": "get_device",
     "list_clips": "list_clips",
     "set_clip_gain": "set_clip_gain",
+    "set_clip_color": "set_clip_color",
+    "set_clip_name": "set_clip_name",
     "get_clip_notes": "get_clip_notes",
     "create_midi_clip": "create_midi_clip",
     "write_clip_notes": "write_clip_notes",
@@ -58,6 +60,7 @@ TOOL_OPERATIONS = {
     "execute_drum_rack_extraction": "execute_drum_rack_extraction",
     "generate_macro_cockpit": "get_selected_rack_macros",
     "open_macro_cockpit": "get_selected_rack_macros",
+    "reload_remote_script": "reload_remote_script",
 }
 LOCAL_FILE_TOOLS = {"save_macro_cockpit", "show_macro_cockpit"}
 
@@ -200,15 +203,24 @@ class RenameOperationTests(unittest.TestCase):
     """Issue #46."""
 
     def test_renames_are_transformative_and_repeatable(self) -> None:
-        for name in ("set_device_properties", "set_chain_properties"):
+        for name in ("set_device_properties", "set_chain_properties", "set_clip_name"):
             with self.subTest(operation=name):
                 operation = OPERATIONS[name]
                 self.assertIs(operation.safety_class, SafetyClass.TRANSFORMATIVE)
                 self.assertEqual(operation.capability, name)
                 self.assertTrue(operation.annotations().idempotent_hint)
 
+    def test_reload_remote_script_is_additive_and_repeatable(self) -> None:
+        operation = OPERATIONS["reload_remote_script"]
+        self.assertIs(operation.safety_class, SafetyClass.ADDITIVE)
+        self.assertEqual(operation.capability, "reload_remote_script")
+        annotations = operation.annotations()
+        self.assertFalse(annotations.read_only_hint)
+        self.assertFalse(annotations.destructive_hint)
+        self.assertTrue(annotations.idempotent_hint)
+
     def test_renames_parse_in_a_batch(self) -> None:
-        device, chain = parse_batch(
+        device, chain, clip = parse_batch(
             [
                 {
                     "method": "ableton.set_device_properties",
@@ -218,10 +230,15 @@ class RenameOperationTests(unittest.TestCase):
                     "method": "ableton.set_chain_properties",
                     "params": {"track": 0, "chain": "Rack/Main", "name": "Body"},
                 },
+                {
+                    "method": "ableton.set_clip_name",
+                    "params": {"track": "Bass", "clip": 0, "name": "Intro"},
+                },
             ]
         )
         self.assertEqual(device.params(), {"track": 0, "device": 1, "name": "De-esser"})
         self.assertEqual(chain.params(), {"track": 0, "chain": "Rack/Main", "name": "Body"})
+        self.assertEqual(clip.params(), {"track": "Bass", "clip": 0, "name": "Intro"})
 
     def test_an_older_script_without_the_capability_is_refused_locally(self) -> None:
         bridge = Bridge({"daw.health": HEALTH})
@@ -424,9 +441,7 @@ class ToolBehaviourTests(unittest.TestCase):
         bridge = Bridge({"daw.health": HEALTH})
         mcp = build_mcp(AbletonianConfig(), bridge=bridge)
         asyncio.run(mcp.call_tool("check_bridge_health", {}))
-        result = asyncio.run(
-            mcp.call_tool("create_return_track", {"name": "Room"})
-        )
+        result = asyncio.run(mcp.call_tool("create_return_track", {"name": "Room"}))
         text = result.content[0].text  # type: ignore[attr-defined]
         self.assertIn("cannot create return track", text)
         self.assertIn("run check_bridge_health", text)
@@ -438,9 +453,7 @@ class ToolBehaviourTests(unittest.TestCase):
                 bridge = Bridge()
                 mcp = build_mcp(AbletonianConfig(), bridge=bridge)
                 try:
-                    asyncio.run(
-                        mcp.call_tool("execute_drum_rack_extraction", {"confirm": loose})
-                    )
+                    asyncio.run(mcp.call_tool("execute_drum_rack_extraction", {"confirm": loose}))
                 except Exception:  # noqa: BLE001 - pydantic may reject it outright
                     pass
                 self.assertEqual(bridge.calls, [])
