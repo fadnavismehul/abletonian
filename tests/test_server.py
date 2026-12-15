@@ -503,6 +503,86 @@ class SidechainToolTests(unittest.TestCase):
         self.assertEqual(bridge.requests, [("ableton.batch", {"operations": operations})])
 
 
+class MidiClipToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bridge = PassthroughBridge()
+        self.mcp = build_mcp(AbletonianConfig(), bridge=self.bridge)
+
+    def test_annotations(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        self.assertTrue(tools["get_clip_notes"].annotations.read_only_hint)
+        self.assertFalse(tools["create_midi_clip"].annotations.read_only_hint)
+        self.assertFalse(tools["write_clip_notes"].annotations.read_only_hint)
+
+    def test_midi_tools_reach_the_bridge(self) -> None:
+        note = {"pitch": "C3", "start_beats": 0, "duration_beats": 1}
+        asyncio.run(self.mcp.call_tool("get_clip_notes", {"track": 1, "clip": 0}))
+        asyncio.run(
+            self.mcp.call_tool(
+                "create_midi_clip",
+                {"track": 1, "start_beats": 0, "length_beats": 4, "name": "Riff", "notes": [note]},
+            )
+        )
+        asyncio.run(
+            self.mcp.call_tool(
+                "write_clip_notes",
+                {"track": 1, "clip": 0, "notes": [note], "mode": "replace", "confirm": True},
+            )
+        )
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.get_clip_notes", {"track": 1, "clip": 0}),
+                (
+                    "ableton.create_midi_clip",
+                    {
+                        "track": 1,
+                        "start_beats": 0,
+                        "length_beats": 4,
+                        "name": "Riff",
+                        "notes": [note],
+                    },
+                ),
+                (
+                    "ableton.write_clip_notes",
+                    {"track": 1, "clip": 0, "notes": [note], "mode": "replace", "confirm": True},
+                ),
+            ],
+        )
+
+    def test_midi_tools_can_be_batched_and_replace_needs_confirm(self) -> None:
+        note = {"pitch": 60, "start_beats": 0, "duration_beats": 1}
+        bad = [
+            {
+                "method": "ableton.write_clip_notes",
+                "params": {"track": 1, "clip": 0, "notes": [note], "mode": "replace"},
+            }
+        ]
+        res = asyncio.run(self.mcp.call_tool("apply_batch", {"operations": bad}))
+        self.assertIn('needs "confirm": true', res.content[0].text)  # type: ignore[attr-defined]
+        self.assertEqual(self.bridge.requests, [])
+
+        good = [
+            {
+                "method": "ableton.create_midi_clip",
+                "params": {"track": 1, "start_beats": 0, "length_beats": 4},
+            },
+            {
+                "method": "ableton.write_clip_notes",
+                "params": {"track": 1, "clip": 0, "notes": [note], "mode": "add"},
+            },
+        ]
+        asyncio.run(self.mcp.call_tool("apply_batch", {"operations": good}))
+        expected = [
+            good[0],
+            {
+                "method": "ableton.write_clip_notes",
+                "params": {**good[1]["params"], "confirm": False},
+            },
+        ]
+        self.assertEqual(self.bridge.requests, [("ableton.batch", {"operations": expected})])
+
+
 class BrowserToolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.bridge = PassthroughBridge()

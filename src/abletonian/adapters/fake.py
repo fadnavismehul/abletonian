@@ -15,6 +15,8 @@ from abletonian.adapters.base import (
     BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
+    ClipNotesQuery,
+    ClipNotesWrite,
     ClipQuery,
     DeviceDelete,
     DeviceInsert,
@@ -22,6 +24,7 @@ from abletonian.adapters.base import (
     DeviceQuery,
     DeviceRead,
     LevelRead,
+    MidiClipCreate,
     MixerChange,
     ParameterChange,
     RackRef,
@@ -316,6 +319,15 @@ class FakeAbletonAdapter:
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
         raise UnsupportedOperation(BrowserLoad.OPERATION)
+
+    def get_clip_notes(self, query: ClipNotesQuery) -> dict[str, Any]:
+        raise UnsupportedOperation(ClipNotesQuery.OPERATION)
+
+    def create_midi_clip(self, change: MidiClipCreate) -> dict[str, Any]:
+        raise UnsupportedOperation(MidiClipCreate.OPERATION)
+
+    def write_clip_notes(self, change: ClipNotesWrite) -> dict[str, Any]:
+        raise UnsupportedOperation(ClipNotesWrite.OPERATION)
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]:
         raise UnsupportedOperation(Batch.OPERATION)

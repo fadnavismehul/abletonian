@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictInt
 
 from abletonian.adapters.base import (
     AdapterError,
@@ -18,6 +18,8 @@ from abletonian.adapters.base import (
     BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
+    ClipNotesQuery,
+    ClipNotesWrite,
     ClipQuery,
     DawAdapter,
     DeviceDelete,
@@ -26,6 +28,7 @@ from abletonian.adapters.base import (
     DeviceQuery,
     DeviceRead,
     LevelRead,
+    MidiClipCreate,
     MixerChange,
     ParameterChange,
     RackRef,
@@ -88,6 +91,8 @@ _BATCH_TYPES = {
         DeviceDelete,
         SidechainChange,
         ClipGainChange,
+        MidiClipCreate,
+        ClipNotesWrite,
     )
 }
 
@@ -114,7 +119,7 @@ def parse_batch(operations: list[dict[str, Any]]) -> tuple[Any, ...]:
             raise ValueError(f"operation {position}: params must be an object")
         try:
             parsed.append(kind(**{k: v for k, v in params.items() if v is not None}))
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"operation {position} ({method}): {exc}") from exc
     return tuple(parsed)
 
@@ -364,7 +369,8 @@ def build_mcp(
         clips the gain with its display text ("-3.0 dB"). Session View clips
         are not listed. Read-only: never changes the Live Set.
 
-        The index is what set_clip_gain takes as clip."""
+        MIDI clips show "is_midi": true. The index is what set_clip_gain,
+        get_clip_notes and write_clip_notes take as clip."""
 
         return send("list_clips", ClipQuery(track=track))
 
@@ -383,6 +389,113 @@ def build_mcp(
         """
 
         return send("set_clip_gain", ClipGainChange(track=track, clip=clip, gain_db=gain_db))
+
+    @mcp.tool(annotations=_op("get_clip_notes"))
+    def get_clip_notes(
+        track: int | str,
+        clip: StrictInt | str,
+        from_beats: float | None = None,
+        to_beats: float | None = None,
+    ) -> str:
+        """Read the notes of an Arrangement View MIDI clip. Read-only: never
+        changes the Live Set.
+
+        clip is the index from list_clips, or the clip's name if it is unique
+        on the track. Audio clips have no notes and are refused. Times are in
+        beats from the start of the clip: 1 beat is a quarter note, so in 4/4
+        a bar is 4 beats and bar 1 starts at beat 0. from_beats and to_beats
+        (both optional) read only that range; leave them out for the whole
+        clip.
+
+        Each note has pitch (0 to 127), name (Live's convention, where MIDI 60
+        is C3), start_beats, duration_beats, velocity and mute, sorted by start
+        then pitch. At most 1000 notes are returned; if there are more it says
+        "truncated": true and gives note_count for the whole range, so read a
+        smaller range. On a Drum Rack track the pitches are the pads: they are
+        plain note numbers, so the name is just the note, not the pad's name.
+        """
+
+        try:
+            request = ClipNotesQuery(
+                track=track, clip=clip, from_beats=from_beats, to_beats=to_beats
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was read."
+        return send("get_clip_notes", request)
+
+    @mcp.tool(annotations=_op("create_midi_clip"))
+    def create_midi_clip(
+        track: int | str,
+        start_beats: float,
+        length_beats: float,
+        name: str | None = None,
+        notes: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Create a new MIDI clip in Arrangement View on a MIDI track, and
+        optionally name it and fill it with notes. Additive; one Live undo
+        step. Needs a newer Live 12 version that can create arrangement
+        clips from a script; otherwise it says so and nothing changes.
+
+        start_beats is where the clip starts and length_beats how long it is
+        (at most 4096). Beats are quarter notes: in 4/4 a bar is 4 beats, and
+        bar 1 starts at beat 0, so bar 5 starts at beat 16. The track must be
+        a MIDI track and the spot must be free. notes use the same shape as
+        write_clip_notes (see it), with times in beats from the clip start.
+        If naming it or writing the notes fails, the new clip is removed
+        again. Returns the clip as list_clips shows it and notes_written.
+        """
+
+        try:
+            request = MidiClipCreate(
+                track=track,
+                start_beats=start_beats,
+                length_beats=length_beats,
+                name=name,
+                notes=tuple(notes) if notes is not None else None,
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("create_midi_clip", request)
+
+    @mcp.tool(annotations=_op("write_clip_notes"))
+    def write_clip_notes(
+        track: int | str,
+        clip: StrictInt | str,
+        notes: list[dict[str, Any]],
+        mode: Literal["add", "replace"] = "add",
+        confirm: StrictBool = False,
+    ) -> str:
+        """Write notes into an Arrangement View MIDI clip. Changes the Live
+        Set; one Live undo step.
+
+        clip is the index from list_clips, or the clip's name if it is unique
+        on the track; it must be a MIDI clip. notes is a list of at most 2000,
+        each {"pitch", "start_beats", "duration_beats", "velocity", "mute"}:
+        pitch is 0 to 127 or a note name such as "C3" or "F#1" (Live's
+        convention: MIDI 60 is C3); start_beats is from the clip start, 0 or
+        more; duration_beats is above 0; velocity is 1 to 127 (default 100);
+        mute is optional (default false). Beats are quarter notes: in 4/4 a
+        bar is 4 beats, and bar 1 starts at beat 0. A Drum Rack's pads are
+        plain pitches (a standard kick is often C1), so check the pad
+        layout with list_devices first. Every note is checked before any is
+        written, and an error names the bad note's position; notes that
+        start at or after the end of the clip are refused.
+
+        mode "add" (default) keeps the clip's notes. mode "replace" removes
+        every existing note first. If the clip already has notes, replace is
+        refused until you pass confirm=true; the refusal says how many would
+        go. Show the user that and pass confirm=true only if they agree.
+        Live's Undo brings the old notes back. Returns notes_written,
+        notes_removed and the clip's note_count afterwards.
+        """
+
+        try:
+            request = ClipNotesWrite(
+                track=track, clip=clip, notes=tuple(notes), mode=mode, confirm=confirm
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("write_clip_notes", request)
 
     @mcp.tool(annotations=_op("browse_library"))
     def browse_library(
@@ -702,7 +815,9 @@ def build_mcp(
         ableton.set_track_properties, ableton.set_device_properties,
         ableton.set_chain_properties, ableton.set_mixer, ableton.insert_device,
         ableton.create_return_track, ableton.create_track, ableton.delete_device
-        (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain.
+        (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain,
+        ableton.create_midi_clip, ableton.write_clip_notes (mode "replace" needs
+        "confirm": true).
         params use the same names as the matching tools. The batch stops at the
         first failure and reports what completed.
 

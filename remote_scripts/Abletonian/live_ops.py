@@ -45,6 +45,8 @@ BATCHABLE_METHODS = (
     "ableton.delete_device",
     "ableton.set_device_sidechain",
     "ableton.set_clip_gain",
+    "ableton.create_midi_clip",
+    "ableton.write_clip_notes",
 )
 
 
@@ -1117,6 +1119,30 @@ def prepare_batch(song, params):
             elif operation["method"] == "ableton.set_clip_gain":
                 if "gain_db" in operation_params:
                     _gain_db_target(operation_params["gain_db"])
+            elif operation["method"] == "ableton.create_midi_clip":
+                clip_length = None
+                if "start_beats" in operation_params:
+                    _number(operation_params["start_beats"], "start_beats", minimum=0.0)
+                if "length_beats" in operation_params:
+                    clip_length = _number(
+                        operation_params["length_beats"],
+                        "length_beats",
+                        above=0.0,
+                        maximum=MAX_MIDI_CLIP_BEATS,
+                    )
+                if operation_params.get("notes") is not None:
+                    _check_notes(operation_params["notes"], clip_length)
+            elif operation["method"] == "ableton.write_clip_notes":
+                if "notes" in operation_params:
+                    _check_notes(operation_params["notes"])
+                if operation_params.get("mode", "add") not in ("add", "replace"):
+                    raise InvalidValue(
+                        f"mode must be 'add' or 'replace', got {operation_params['mode']!r}"
+                    )
+                if "confirm" in operation_params and not isinstance(
+                    operation_params["confirm"], bool
+                ):
+                    raise InvalidValue("confirm must be true or false")
         except LiveOpsError as exc:
             raise type(exc)(f"operation {position}: {exc}; nothing was changed", exc.hint) from exc
 
@@ -1140,6 +1166,21 @@ def prepare_batch(song, params):
             # Keep the kind and hint of the underlying error.
             wrapped = type(exc)(f"operation {position}: {exc}; nothing was changed", exc.hint)
             raise wrapped from exc
+
+    # A replace removes notes the caller may not have seen, and inside a batch
+    # there is no preview, so it must carry its own confirm like a delete.
+    for position, operation in enumerate(operations):
+        operation_params = operation.get("params", {})
+        if (
+            operation["method"] == "ableton.write_clip_notes"
+            and isinstance(operation_params, dict)
+            and operation_params.get("mode") == "replace"
+            and operation_params.get("confirm") is not True
+        ):
+            raise NeedsConfirmation(
+                f"operation {position} (ableton.write_clip_notes) with mode \"replace\" needs "
+                "\"confirm\": true inside a batch; nothing was changed"
+            )
 
     atomic = params.get("atomic", True)
     if not isinstance(atomic, bool):
@@ -2644,6 +2685,8 @@ def _clip_payload(index, clip, signature):
         "end_bar": _bar_position(end, signature),
         "is_audio": bool(_get(clip, "is_audio_clip", False)),
     }
+    if _is_midi(clip):
+        payload["is_midi"] = True
     if bool(_get(clip, "muted", False)):
         payload["muted"] = True
     if payload["is_audio"]:
@@ -3201,6 +3244,475 @@ def _restore_selection(view, previous):
     return None
 
 
+# MIDI clips and notes (RFC 0006, issue #48) ---------------------------------
+#
+# Live Object Model properties used (Cycling '74 LOM docs, Track and Clip;
+# checked in Live 12.4.17 on 2026-12-15):
+# - Track.has_midi_input, Track.arrangement_clips, Track.create_midi_clip
+#   (start_time, length) on newer Live 12 versions only, Track.delete_clip.
+# - Clip.is_midi_clip, Clip.is_audio_clip, Clip.name (read/write),
+#   Clip.start_time, Clip.end_time, Clip.length.
+# - Clip.get_notes_extended(from_pitch, pitch_span, from_time, time_span):
+#   note objects with pitch, start_time, duration, velocity, mute.
+# - Clip.add_new_notes(tuple of Live.Clip.MidiNoteSpecification).
+# - Clip.remove_notes_extended(from_pitch, pitch_span, from_time, time_span).
+# Note times are beats (quarter notes) from the clip start. Pitches use Live's
+# naming, where MIDI 60 is C3.
+
+MAX_MIDI_CLIP_BEATS = 4096.0
+MAX_NOTES_WRITTEN = 2000
+MAX_NOTES_READ = 1000
+DEFAULT_NOTE_VELOCITY = 100
+# Reading or removing "every note" uses a time span far longer than any clip,
+# since notes outside the clip's loop would otherwise be missed (a guess that
+# Live accepts a span this large).
+ALL_BEATS = 1000000.0
+NOTE_FIELDS = ("pitch", "start_beats", "duration_beats", "velocity", "mute")
+NOTES_HINT = (
+    'Each note is {"pitch": 60 or "C3", "start_beats": 0, "duration_beats": 1, '
+    '"velocity": 100, "mute": false}. Beats are quarter notes from the clip start.'
+)
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_NOTE_LETTERS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_NOTE_NAME = re.compile(r"^\s*([A-Ga-g])\s*([#b]?)\s*(-?\d+)\s*$")
+
+
+def _pitch_name(pitch):
+    """Live's name for a MIDI pitch: 60 is "C3", 0 is "C-2", 127 is "G8"."""
+
+    return f"{NOTE_NAMES[pitch % 12]}{pitch // 12 - 2}"
+
+
+def _parse_pitch(value):
+    """A pitch from a whole number 0..127 or a note name such as "C3", "F#1", "Bb2"."""
+
+    if isinstance(value, bool):
+        raise InvalidValue("pitch must be a whole number from 0 to 127 or a note name like 'C3'")
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int):
+        pitch = value
+    elif isinstance(value, str):
+        match = _NOTE_NAME.match(value)
+        if match is None:
+            raise InvalidValue(
+                f"pitch '{value}' is not a note name like 'C3' or 'F#1' (MIDI 60 is C3)"
+            )
+        letter, accidental, octave = match.groups()
+        pitch = (int(octave) + 2) * 12 + _NOTE_LETTERS[letter.upper()]
+        pitch += {"#": 1, "b": -1, "": 0}[accidental]
+    else:
+        raise InvalidValue("pitch must be a whole number from 0 to 127 or a note name like 'C3'")
+    if not 0 <= pitch <= 127:
+        raise InvalidValue(f"pitch {value!r} is outside 0..127 (C-2 to G8)")
+    return pitch
+
+
+def _number(value, label, minimum=None, above=None, maximum=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise InvalidValue(f"{label} must be a number, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise InvalidValue(f"{label} must be at least {minimum:g}, got {value:g}")
+    if above is not None and value <= above:
+        raise InvalidValue(f"{label} must be greater than {above:g}, got {value:g}")
+    if maximum is not None and value > maximum:
+        raise InvalidValue(f"{label} must be at most {maximum:g}, got {value:g}")
+    return float(value)
+
+
+def _check_notes(notes, length=None):
+    """Validate a ``notes`` list completely and return normalised notes.
+
+    Raises ``InvalidValue`` naming the index of the first bad note, before
+    anything is written. With ``length`` (the clip length in beats), a note
+    that starts at or after it is refused.
+    """
+
+    if not isinstance(notes, (list, tuple)) or not notes:
+        raise InvalidValue("notes must be a non-empty list of notes", NOTES_HINT)
+    if len(notes) > MAX_NOTES_WRITTEN:
+        raise InvalidValue(
+            f"at most {MAX_NOTES_WRITTEN} notes can be written in one call, got {len(notes)}",
+            "Write the notes in several calls with mode 'add'.",
+        )
+    checked = []
+    for position, note in enumerate(notes):
+        try:
+            checked.append(_check_note(note, length))
+        except InvalidValue as exc:
+            raise InvalidValue(f"note {position}: {exc}", exc.hint or NOTES_HINT) from exc
+    return checked
+
+
+def _check_note(note, length):
+    if not isinstance(note, dict):
+        raise InvalidValue("a note must be an object")
+    unknown = [key for key in note if key not in NOTE_FIELDS]
+    if unknown:
+        raise InvalidValue(
+            f"unknown field {unknown[0]!r}; the fields are {', '.join(NOTE_FIELDS)}"
+        )
+    if "pitch" not in note:
+        raise InvalidValue("missing 'pitch'")
+    pitch = _parse_pitch(note["pitch"])
+    if "start_beats" not in note:
+        raise InvalidValue("missing 'start_beats'")
+    if "duration_beats" not in note:
+        raise InvalidValue("missing 'duration_beats'")
+    start = _number(note["start_beats"], "start_beats", minimum=0.0)
+    duration = _number(note["duration_beats"], "duration_beats", above=0.0)
+    velocity = note.get("velocity", DEFAULT_NOTE_VELOCITY)
+    if isinstance(velocity, float) and velocity.is_integer():
+        velocity = int(velocity)
+    if isinstance(velocity, bool) or not isinstance(velocity, int) or not 1 <= velocity <= 127:
+        raise InvalidValue(f"velocity must be a whole number from 1 to 127, got {velocity!r}")
+    mute = note.get("mute", False)
+    if not isinstance(mute, bool):
+        raise InvalidValue(f"mute must be true or false, got {mute!r}")
+    if length is not None and start >= length:
+        raise InvalidValue(
+            f"starts at beat {start:g}, at or after the end of the clip (length {length:g} "
+            "beats), so it would never play",
+            "Start notes inside the clip, or make the clip longer.",
+        )
+    return {
+        "pitch": pitch,
+        "start_beats": start,
+        "duration_beats": duration,
+        "velocity": velocity,
+        "mute": mute,
+    }
+
+
+def _note_spec(pitch, start_time, duration, velocity, mute):
+    """Build one ``Live.Clip.MidiNoteSpecification``. Replaced by tests."""
+
+    try:
+        import Live  # only exists inside Live
+
+        return Live.Clip.MidiNoteSpecification(
+            pitch=pitch,
+            start_time=start_time,
+            duration=duration,
+            velocity=velocity,
+            mute=mute,
+        )
+    except Exception as exc:
+        raise NotSupported(
+            f"this version of Live cannot build note specifications from a script ({exc})",
+            "Write the notes in Live yourself.",
+        ) from exc
+
+
+def _is_midi(clip):
+    value = _get(clip, "is_midi_clip")
+    if value is None:
+        return not bool(_get(clip, "is_audio_clip", False))
+    return bool(value)
+
+
+def _clip_length(clip):
+    length = _get(clip, "length")
+    if isinstance(length, (int, float)) and not isinstance(length, bool) and length > 0:
+        return float(length)
+    return float(clip.end_time) - float(clip.start_time)
+
+
+def _require_midi_clip(clip, track):
+    if not _is_midi(clip):
+        raise InvalidValue(
+            f"clip '{_str(clip.name)}' on '{_str(track.name)}' is an audio clip; only MIDI "
+            "clips have notes",
+            "Pick a MIDI clip from list_clips (is_midi is true).",
+        )
+
+
+def _read_notes(clip, from_pitch, pitch_span, from_time, time_span):
+    read = getattr(clip, "get_notes_extended", None)
+    if not callable(read):
+        raise NotSupported(
+            "this version of Live cannot read MIDI notes from a script "
+            "(Clip.get_notes_extended is missing)",
+            "Update Live, or read the notes in Live yourself.",
+        )
+    notes = []
+    for note in _tuple(read(from_pitch, pitch_span, from_time, time_span)):
+        pitch = _get(note, "pitch")
+        if pitch is None:
+            raise LiveOpsError("Live returned a note without a pitch")
+        velocity = float(_get(note, "velocity", DEFAULT_NOTE_VELOCITY))
+        notes.append(
+            {
+                "pitch": int(pitch),
+                "start_beats": round(float(_get(note, "start_time", 0.0)), 6),
+                "duration_beats": round(float(_get(note, "duration", 0.0)), 6),
+                "velocity": int(velocity) if velocity == int(velocity) else round(velocity, 3),
+                "mute": bool(_get(note, "mute", False)),
+            }
+        )
+    notes.sort(key=lambda n: (n["start_beats"], n["pitch"]))
+    return notes
+
+
+def _all_notes(clip):
+    return _read_notes(clip, 0, 128, 0.0, ALL_BEATS)
+
+
+def _add_notes(clip, notes):
+    add = getattr(clip, "add_new_notes", None)
+    if not callable(add):
+        raise NotSupported(
+            "this version of Live cannot add MIDI notes from a script "
+            "(Clip.add_new_notes is missing)",
+            "Update Live, or write the notes in Live yourself.",
+        )
+    specs = tuple(
+        _note_spec(
+            pitch=note["pitch"],
+            start_time=note["start_beats"],
+            duration=note["duration_beats"],
+            velocity=note["velocity"],
+            mute=note["mute"],
+        )
+        for note in notes
+    )
+    add(specs)
+
+
+def _notes_past_end(notes, length):
+    return sum(1 for note in notes if note["start_beats"] + note["duration_beats"] > length)
+
+
+def get_clip_notes(song, params):
+    """Read the notes of an arrangement MIDI clip. Read-only: never changes the Set.
+
+    Uses ``Clip.get_notes_extended(0, 128, from, span)`` for the range
+    ``from_beats`` to ``to_beats`` (default the whole clip, ``Clip.length``).
+    Notes come back sorted by start then pitch, at most ``MAX_NOTES_READ``;
+    ``note_count`` is the number in the range. Guess, not checked in Live:
+    that the time range selects notes by their start time, and that times
+    are relative to the clip start. Not yet run in Live.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    clip_index, clip = resolve_clip(track, kind, _required(params, "clip"))
+    _require_midi_clip(clip, track)
+    length = _clip_length(clip)
+    start = 0.0
+    end = length
+    if params.get("from_beats") is not None:
+        start = _number(params["from_beats"], "from_beats", minimum=0.0)
+    if params.get("to_beats") is not None:
+        end = _number(params["to_beats"], "to_beats")
+    if end <= start:
+        raise InvalidValue(
+            f"to_beats ({end:g}) must be greater than from_beats ({start:g})",
+            "Leave both out to read the whole clip.",
+        )
+    notes = _read_notes(clip, 0, 128, start, end - start)
+    total = len(notes)
+    shown = notes[:MAX_NOTES_READ]
+    result = {
+        "track": _track_ref_payload(kind, index, track),
+        "clip": {"index": clip_index, "name": _str(clip.name), "length_beats": length},
+        "from_beats": start,
+        "to_beats": end,
+        "note_count": total,
+        "truncated": total > len(shown),
+        "notes": [{"name": _pitch_name(n["pitch"]), **n} for n in shown],
+    }
+    if result["truncated"]:
+        result["note"] = (
+            f"Showing the first {len(shown)} of {total} notes. Read a smaller range with "
+            "from_beats and to_beats to see the rest."
+        )
+    return result
+
+
+def write_clip_notes(song, params):
+    """Add notes to, or replace the notes of, an arrangement MIDI clip. Transformative.
+
+    ``notes`` are checked completely before anything is written. ``mode``
+    "add" (default) keeps the existing notes. "replace" removes every note
+    first with ``Clip.remove_notes_extended``, and needs ``confirm=true`` if
+    the clip has any. If adding fails after a removal, the removed notes are
+    put back. Not yet run in Live.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    clip_index, clip = resolve_clip(track, kind, _required(params, "clip"))
+    _require_midi_clip(clip, track)
+    mode = params.get("mode", "add")
+    if mode not in ("add", "replace"):
+        raise InvalidValue(f"mode must be 'add' or 'replace', got {mode!r}")
+    confirm = params.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise InvalidValue("confirm must be true or false")
+    length = _clip_length(clip)
+    notes = _check_notes(_required(params, "notes"), length)
+
+    existing = _all_notes(clip) if mode == "replace" else []
+    if existing and not confirm:
+        raise NeedsConfirmation(
+            f"mode 'replace' would remove the {len(existing)} existing notes of clip "
+            f"'{_str(clip.name)}' on '{_str(track.name)}' before writing {len(notes)}. "
+            "Nothing was changed."
+        )
+    removed = _replace_or_add(clip, notes, existing, track)
+    after = len(_all_notes(clip))
+    result = {
+        "track": _track_ref_payload(kind, index, track),
+        "clip": _clip_payload(clip_index, clip, _time_signature(song)),
+        "mode": mode,
+        "notes_written": len(notes),
+        "notes_removed": removed,
+        "note_count": after,
+    }
+    past = _notes_past_end(notes, length)
+    if past:
+        result["warning"] = (
+            f"{past} note(s) end after the clip's end ({length:g} beats) and will be cut off "
+            "when played."
+        )
+    return result
+
+
+def _replace_or_add(clip, notes, existing, track):
+    """Remove ``existing`` (a replace) then add ``notes``. Returns how many were removed."""
+
+    removed = 0
+    if existing:
+        remove = getattr(clip, "remove_notes_extended", None)
+        if not callable(remove):
+            raise NotSupported(
+                "this version of Live cannot remove MIDI notes from a script "
+                "(Clip.remove_notes_extended is missing)",
+                "Use mode 'add', or clear the clip in Live yourself.",
+            )
+        remove(0, 128, 0.0, ALL_BEATS)
+        removed = len(existing)
+    try:
+        _add_notes(clip, notes)
+    except Exception as exc:
+        if not removed:
+            raise
+        # Fail closed: put the removed notes back rather than leave a clip
+        # that lost its notes and gained none.
+        try:
+            _add_notes(clip, existing)
+        except Exception as restore_exc:
+            raise LiveOpsError(
+                f"{exc}. Putting the {removed} removed notes back then failed too "
+                f"({restore_exc}), so clip '{_str(clip.name)}' on '{_str(track.name)}' may be "
+                "empty.",
+                "Press Undo in Live to get the old notes back.",
+            ) from exc
+        message = f"{exc}. The {removed} removed notes were put back."
+        if isinstance(exc, LiveOpsError):
+            raise type(exc)(message, exc.hint) from exc
+        raise LiveOpsError(message) from exc
+    return removed
+
+
+def create_midi_clip(song, params):
+    """Create an arrangement MIDI clip, optionally named and filled. Additive.
+
+    Uses ``Track.create_midi_clip(start_time, length)``, which only newer
+    Live 12 versions have. The new clip is found by comparing
+    ``Track.arrangement_clips`` before and after. If naming or writing notes
+    fails, the clip is deleted again with ``Track.delete_clip`` when that
+    exists. Not yet run in Live.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    start = _number(_required(params, "start_beats"), "start_beats", minimum=0.0)
+    length = _number(
+        _required(params, "length_beats"),
+        "length_beats",
+        above=0.0,
+        maximum=MAX_MIDI_CLIP_BEATS,
+    )
+    name = _new_name(params, "clip") if params.get("name") is not None else None
+    notes = _check_notes(params["notes"], length) if params.get("notes") is not None else []
+    if kind != "track" or not bool(_get(track, "has_midi_input", False)):
+        raise InvalidValue(
+            f"track '{_str(track.name)}' is not a MIDI track, so it cannot hold a MIDI clip",
+            "Use a MIDI track, or create one with create_track.",
+        )
+    create = getattr(track, "create_midi_clip", None)
+    if not callable(create):
+        raise NotSupported(
+            "this version of Live cannot create arrangement MIDI clips from a script "
+            "(Track.create_midi_clip is missing)",
+            "Update Live to a newer 12.x version, or draw the clip in Live yourself.",
+        )
+    before = _arrangement_clips(track, kind)
+    try:
+        create(start, length)
+    except Exception as exc:
+        raise LiveOpsError(
+            f"Live could not create a MIDI clip on '{_str(track.name)}' at beat {start:g}: {exc}",
+            "The spot may already hold a clip. Check list_clips.",
+        ) from exc
+    after = _arrangement_clips(track, kind)
+    new_positions = [
+        i for i, clip in enumerate(after) if not any(_same(clip, old) for old in before)
+    ]
+    if len(new_positions) != 1:
+        raise LiveOpsError(
+            f"Live did not report exactly one new clip on '{_str(track.name)}' after creating "
+            f"one ({len(new_positions)} new)",
+            CLIP_HINT,
+        )
+    position = new_positions[0]
+    clip = after[position]
+    try:
+        if name is not None:
+            clip.name = name
+        if notes:
+            _add_notes(clip, notes)
+    except Exception as exc:
+        _remove_new_clip(track, clip, exc)
+    result = {
+        "track": _track_ref_payload(kind, index, track),
+        "clip": _clip_payload(position, clip, _time_signature(song)),
+        "notes_written": len(notes),
+    }
+    if position < len(after) - 1:
+        result["note"] = (
+            f"Clips from index {position + 1} on moved down by one; use list_clips before "
+            "referring to them by index."
+        )
+    return result
+
+
+def _remove_new_clip(track, clip, exc):
+    """Delete a clip that could not be set up, then raise ``exc`` with that said."""
+
+    delete = getattr(track, "delete_clip", None)
+    if not callable(delete):
+        raise LiveOpsError(
+            f"could not set up the new clip: {exc}. Track.delete_clip is missing, so the empty "
+            f"clip '{_str(_get(clip, 'name'))}' is still on '{_str(track.name)}'.",
+            "Delete the clip in Live, or press Undo.",
+        ) from exc
+    try:
+        delete(clip)
+    except Exception as delete_exc:
+        raise LiveOpsError(
+            f"could not set up the new clip: {exc}. Removing it then failed too "
+            f"({delete_exc}), so it was NOT removed: it is still on '{_str(track.name)}'.",
+            "Delete the clip in Live, or press Undo.",
+        ) from exc
+    message = (
+        f"could not set up the new clip: {exc}. It was removed again; Live may still list "
+        "this as an undo step that changes nothing."
+    )
+    if isinstance(exc, LiveOpsError):
+        raise type(exc)(message, exc.hint) from exc
+    raise LiveOpsError(message) from exc
+
+
 # Helpers ------------------------------------------------------------------
 
 
@@ -3430,6 +3942,9 @@ _HANDLERS = {
     "ableton.set_device_sidechain": set_device_sidechain,
     "ableton.list_clips": list_clips,
     "ableton.set_clip_gain": set_clip_gain,
+    "ableton.create_midi_clip": create_midi_clip,
+    "ableton.get_clip_notes": get_clip_notes,
+    "ableton.write_clip_notes": write_clip_notes,
     "ableton.browse_library": browse_library,
     "ableton.load_browser_item": load_browser_item,
     "ableton.batch": batch,
