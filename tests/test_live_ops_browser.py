@@ -428,6 +428,39 @@ class LoadTests(BrowserTestCase):
         self.load(track="Kick", item="Midi Effects/Arpeggiator")
         self.assertEqual(len(self.kit.browser.loaded), 2)
 
+    def test_non_device_items_outside_device_roots_need_confirm_on_an_empty_track(self):
+        self.kit.browser.samples = folder("Samples", folder("Loops", Item("Break Loop")))
+        self.kit.browser.clips = folder("Clips", Item("Intro Clip"))
+        self.assertEqual(self.kit.song.tracks[0].devices, [])
+
+        for path, name in (
+            ("user_folders/Sample Packs/Kick Loop", "Kick Loop"),
+            ("samples/Loops/Break Loop", "Break Loop"),
+            ("clips/Intro Clip", "Intro Clip"),
+        ):
+            with self.subTest(path=path):
+                self.kit.browser.loaded.clear()
+                self.kit.song.view.writes.clear()
+                with self.assertRaises(NeedsConfirmation) as raised:
+                    self.load(track="Kick", item=path, confirm=False)
+
+                message = str(raised.exception)
+                self.assertIn("not marked as a device", message)
+                self.assertIn("'Kick'", message)
+                self.assertEqual(self.kit.browser.loaded, [])
+                self.assertEqual(self.kit.song.view.writes, [])
+
+                self.load(track="Kick", item=path, confirm=True)
+                self.assertEqual(self.kit.browser.loaded, [(name, "Kick")])
+
+    def test_a_device_item_outside_device_roots_needs_no_confirm_on_an_empty_track(self):
+        self.kit.browser.user_library.children += (Item("Saved Device", device=True),)
+        self.assertEqual(self.kit.song.tracks[0].devices, [])
+
+        self.load(track="Kick", item="user_library/Saved Device")
+
+        self.assertEqual(self.kit.browser.loaded, [("Saved Device", "Kick")])
+
     def test_confirm_must_be_a_real_boolean(self):
         self.kit.song.tracks[0].devices = [SimpleNamespace(name="Analog", class_name="x")]
         for value in ("true", 1, "yes"):

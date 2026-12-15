@@ -543,6 +543,11 @@ def build_mcp(
         On a track with no devices, or when loading an effect, no confirm is
         needed. Live's Undo brings the old instrument back.
 
+        Items that are not devices and sit outside the device roots (samples,
+        clips, packs, user_library, current_project, user_folders) also need
+        confirm=true, even on a track with no devices, because loading them
+        may add or replace clips. Items marked is_device are exempt.
+
         The result lists the track's devices before and after. Live may finish
         loading a moment after this returns, so call list_devices to confirm;
         a warning says when nothing visible changed yet. The track you name
