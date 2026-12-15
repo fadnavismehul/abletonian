@@ -35,7 +35,7 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | --- | --- | --- |
 | `list_tracks` | `ableton.list_tracks` | Names, group parent, colour, output routing, volume, pan, sends, mute/solo, device names. Covers regular, return, and main tracks. The tool defaults to `detail="compact"` (levels as display text, no routing options), about a quarter of the size, so large sets fit; `detail="full"` adds raw values and the output routing choices. `name` keeps tracks whose name contains it. |
 | `list_devices` | `ableton.list_devices` | Devices per track (or all tracks) with name, path, class and on/off, and rack chains with index, name and device count. Devices whose sidechain input Live exposes (Compressor) also show `sidechain: {"on", "from", "channel"}`; see [Sidechain](#sidechain). The tool defaults to `detail="compact"` (no parameters; issue #42, a full dump of one Drum Rack track reached 2.5 MB). `detail="full"` or `include_parameters=true` adds every parameter with raw value, range, display text, and options. `max_depth` (0-4, default 4) limits how many rack levels have their chains expanded; `max_depth=0` lists a Drum Rack's chains by name and device count only (`"truncated": true`). Without `detail` or `include_parameters` the bridge keeps its old default (full for one track, compact for all tracks); the tool always sends `include_parameters`. Read-only. |
-| `get_device` | `ableton.get_device` | One device, by the same index, name or path the write tools take, with its parameters (raw value, display text, min/max, options, original name). `parameters` keeps only those whose name or original name contains it (case-insensitive; Utility's `Gain` alias works), or any of a list. A rack's chains are listed by name and device count only. Use it to read one value instead of a whole `list_devices` dump. Read-only. |
+| `get_device` | `ableton.get_device` | One device, by the same index, name or path the write tools take, with its parameters (raw value, display text, min/max, options, original name). `parameters` keeps only those whose name or original name contains it (case-insensitive; Utility's `Gain` alias works), or any of a list. A rack's chains are listed by name and device count only. Use it to read one value instead of a whole `list_devices` dump. A device with more than 40 parameters (Operator has about 250; its full form was 60,784 characters and the MCP client refused it) is returned in a short form when no `parameters` filter is given: each parameter has only `index`, `name`, `value` and `display`, with `"parameters_compact": true` and a `note` to pass `parameters` for ranges and options. With a filter, or with 40 parameters or fewer, nothing changes. Read-only. Short form checked in Live 12.4.17 on 2026-12-15. |
 | `list_clips` | `ableton.list_clips` | A track's Arrangement View clips (`Track.arrangement_clips`, Live 11+): index, name, start/end/length in beats, start/end as `bar.beat.sixteenth` from the song's time signature, audio or MIDI, muted, and for audio clips `gain` (0..1) and `gain_display`. Read-only. Session View clips are not listed. Checked in Live 12.4.16 on 2026-11-08 (issue #50). |
 | `read_levels` | `ableton.read_levels` | Realtime read (issue #45): sample track output meters for `seconds` (0.5 to 10, default 4) while Live plays, for up to 16 tracks (`tracks`, default every regular track; `include_returns`, `include_main`). Per track: `peak`, `rms_of_samples`, `hold_peak`, left/right peaks, `sample_count`. Meter positions 0..1, not dBFS. Never starts or stops the transport; refuses with `transport_stopped` when Live is not playing. See [Reading levels](#reading-levels). |
 | `generate_macro_cockpit` | `ableton.get_selected_rack_macros` | Read the selected Rack's macros (read-only) and return a grouped Macro Cockpit spec plus a text summary. See [RFC 0002](../rfcs/0002-selected-rack-macro-cockpit.md). |
@@ -49,6 +49,11 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `set_clip_color` | `ableton.set_clip_color` | Color one arrangement clip (`clip`) or every clip on a track (`all: true`) with `color` (`"#RRGGBB"`), `color_index` or `match_track: true`. Transformative, one undo step, batchable. Not validated in Live. |
 | `set_clip_name` | `ableton.set_clip_name` | Rename one arrangement clip (`Clip.name`, `Track.arrangement_clips`, Live 11+). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name; `name` may be empty. Transformative, one undo step, batchable. Not validated in Live. |
 | `set_clip_gain` | `ableton.set_clip_gain` | Set an arrangement audio clip's Gain in dB (`-3`, `"-3 dB"`, `"-inf dB"`). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name. Transformative, one undo step, batchable. See [Clips](#clips). Checked in Live 12.4.16 on 2026-11-08 (issue #50). |
+| `get_clip_notes` | `ableton.get_clip_notes` | Read the notes of an arrangement MIDI clip (`Clip.get_notes_extended`), optionally bounded by `from_beats` and `to_beats`, sorted by start then pitch (at most 1,000 notes returned; `truncated: true` if more). Read-only. Checked in Live 12.4.17 on 2026-12-15 (issue #48). |
+| `create_midi_clip` | `ableton.create_midi_clip` | Create an arrangement MIDI clip on a MIDI track (`Track.create_midi_clip(start_beats, length_beats)`, Live 12+), optionally named and filled with notes; fails closed via `Track.delete_clip` if naming or note writing fails. It refuses a clip that would overlap an existing arrangement clip (unit-tested only, not yet re-run in Live). Additive, one undo step, batchable. Checked in Live 12.4.17 on 2026-12-15 (issue #48). |
+| `write_clip_notes` | `ableton.write_clip_notes` | Write notes (`pitch` 0..127 or `"C3"`/`"F#1"`, `start_beats`, `duration_beats`, `velocity`, `mute`) into an arrangement MIDI clip (`Clip.add_new_notes`). `mode="add"` keeps existing notes; `mode="replace"` clears existing notes first (`Clip.remove_notes_extended`) and requires `confirm=true` if the clip has notes (restores old notes if adding fails). Transformative, one undo step, batchable. Checked in Live 12.4.17 on 2026-12-15 (issue #48). |
+| `browse_library` | `ableton.browse_library` | List or search Live's browser (`Application.browser`) to find a preset, rack, sample or plugin to load. `path` is a root (`instruments`, `sounds`, `drums`, `audio_effects`, `midi_effects`, `max_for_live`, `plugins`, `clips`, `samples`, `packs`, `user_library`, `current_project`, `user_folders`; "Audio Effects" also works) plus child names joined with `/` (a `/` inside a name is written `\/`). Without `query` it lists direct children, or the roots; with `query` it searches names (case-insensitive substring) under the path or every root, breadth first, and stops after 5,000 items or 2.0 seconds with `"truncated": true` and a note to give a `path`. `limit` defaults to 50, at most 200. Items carry `name`, `path`, `is_folder`, `is_loadable`, `is_device` and `uri`. Read-only: never changes the Set or the selection. See [Browser](#browser). Checked in Live 12.4.17 on 2026-12-15 (RFC 0005, issue #51). |
+| `load_browser_item` | `ableton.load_browser_item` | Load a browser item (by its `path` from `browse_library`) onto a track with `Browser.load_item`, after selecting the track and before putting the earlier selection back. The item must be loadable. Outside `audio_effects` and `midi_effects`, a track that already has devices needs `confirm=true`, because an instrument or sound replaces the current instrument; the refusal names the devices. An item that is not a device and sits outside the device roots (samples, clips, packs, `user_library`, `current_project`, `user_folders`) also needs `confirm=true`, even on an empty track, because it may add or replace clips; that guard is unit-tested only, not yet re-run in Live. Returns the devices before and after, a note to check with `list_devices`, and a warning when nothing visible changed. Transformative, one undo step, not batchable. See [Browser](#browser). Checked in Live 12.4.17 on 2026-12-15 (RFC 0005, issue #51). |
 | `set_track_properties` | `ableton.set_track_properties` | Rename and recolour (`"#RRGGBB"` or a palette index). Live shows a return's letter in front of its name, so a leading `A-` is dropped when renaming return A. |
 | `set_device_properties` | `ableton.set_device_properties` | Rename a device (`Device.name`), at the top of a track or inside racks by its path. Transformative. Returns the name and printed path before and after; renaming can change the device's own path and a same-named sibling's (issue #46). |
 | `set_chain_properties` | `ableton.set_chain_properties` | Rename a rack chain (`Chain.name`). `chain` is the rack's path plus the chain's name or index: `"Vocal Rack/Main"`, `"Drum Rack/returns/0"`. Transformative. Returns the name and path before and after. |
@@ -177,6 +182,45 @@ Rack inside a Drum Rack chain ("Snare" to "Snare X") also renamed that chain
 and its pad. The returned path already shows this
 (`C78 Core Kit/Snare X/Snare X`), so use the path from the result, not the
 old chain name. Each rename is one undo step.
+
+### Browser
+
+`browse_library` and `load_browser_item` (RFC 0005, issue #51) use
+`Live.Application.get_application().browser`. `live_ops._application()`
+imports `Live` only when called, and tests replace it through
+`live_ops._application_provider`. Every property below is a guess from the
+Live Object Model, not validated in Live:
+
+- `Browser.instruments`, `sounds`, `drums`, `audio_effects`, `midi_effects`,
+  `max_for_live`, `plugins`, `clips`, `samples`, `packs`, `user_library`,
+  `current_project` are root items, and `Browser.user_folders` is a list of
+  them. The list is shown as one root, `user_folders`.
+- `BrowserItem.name`, `uri`, `is_folder`, `is_device`, `is_loadable` and
+  `children` (`iter_children` only when `children` is missing).
+- `Browser.load_item(item)` loads onto `Song.view.selected_track`, which is
+  writable. A load onto a MIDI track that has an instrument replaces it.
+
+A path is the root key then child names, so `sounds/Brass/Solo Trumpet`.
+Later segments match exactly first, then without regard to case. When a
+folder holds two items with one name, the first is taken.
+
+The search is breadth first and counts every item it looks at. It stops at
+5,000 items or 2.0 seconds (`BROWSE_MAX_VISITS`, `BROWSE_MAX_SECONDS`, both
+guesses at safe numbers) and says so, but it cannot interrupt a single slow
+`children` read. Roots and the starting folder are never matches.
+
+`load_browser_item` checks that `selected_track` took the new value before it
+loads, and refuses if not, so an item cannot land on the wrong track. If it
+cannot tell tracks apart by Live identity it compares names. The earlier
+selection is restored in a `finally`, even when `load_item` raises; if that
+restore fails the result (or the error) says so. The load is wrapped in one
+undo step through `UNDO_STEP_METHODS`, not `BATCHABLE_METHODS`.
+
+To check in Live: whether `load_item` follows the selection at once, whether
+the device list changes before the call returns (the result's
+`devices_after` may lag), what happens for an instrument on an audio, return
+or main track, how long a search of `plugins` and `packs` takes, and whether
+each load is one undo step.
 
 ### Values by display text
 
@@ -486,12 +530,39 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
 
 ## Validation log
 
+### Merged Remote Script 0.10.0 (not yet run in Live)
+
+The Live runs below were each made on their own branch, at Remote Script 0.8.0
+or 0.9.0. After merging `feat/clip-color-and-reload` with the browser and MIDI
+note work, the combined Remote Script reports `ADAPTER_VERSION` 0.10.0. That
+combined build has not been run in Live. The follow-up safety guards on
+`ableton.load_browser_item` (the `confirm` rule for items that are not devices
+and sit outside the device roots) and on `ableton.create_midi_clip` (refusing a
+clip that overlaps an existing one) are unit-tested only and have not been
+re-run in Live.
+
 ### 2026-12-15 (`feat/clip-color-and-reload`), Live 12.4.17, macOS
 
 Remote Script 0.9.0 installed from `feat/clip-color-and-reload` via `scripts.install_remote_script`. Set: `testing/First Light Project/First Light.als`, untouched and not saved.
 
 - `daw.reload`: returned `reloaded: true`, listed all 21 `ableton.*` handlers (including `ableton.set_clip_color` and `ableton.set_clip_name`), and accurately reported `bridge_server_changed: true` with the None-and-back hint because `bridge_server.py` changed on disk.
 - `ableton.set_clip_color` and `ableton.set_clip_name`: `First Light.als` has 0 arrangement clips (`list_clips` returned `[]` on all 4 tracks), so only the `not_found` error paths ran against Live; arrangement-clip mutation paths remain unit-tested only.
+
+### 2026-12-15 (`feat/midi-clip-notes`), Live 12.4.17, macOS
+
+Remote Script 0.9.0 installed from `feat/midi-clip-notes` via `scripts.install_remote_script` and reloaded with `daw.reload`. Set: `testing/First Light Project/First Light.als`, undone (`ableton.undo` `count=3`) and not saved.
+
+- `ableton.create_midi_clip`: created `"Test Riff"` (beats `0.0..4.0`) with `"C3"` (`60`) and `64` (`E3`) on `2-MIDI`; returned `is_midi: true`, `notes_written: 2`.
+- `ableton.get_clip_notes`: read back both notes sorted by `start_beats` with pitch names (`"C3"`, `"E3"`).
+- `ableton.write_clip_notes`: `mode="add"` appended `"G3"` (`note_count: 3`); `mode="replace"` without `confirm` refused with `confirmation_required` naming the 3 existing notes; `mode="replace"` with `confirm=true` replaced with `"A3"` (`notes_removed: 3`, `note_count: 1`), confirmed via `get_clip_notes`. Three `ableton.undo` steps left `2-MIDI` with `0` arrangement clips. Pass.
+
+### 2026-12-15 (`feat/browser-load`), Live 12.4.17, macOS
+
+Remote Script 0.8.0 installed from `feat/browser-load` via `scripts.install_remote_script` and reloaded with `daw.reload`. Set: `testing/First Light Project/First Light.als`, undone after checks and not saved.
+
+- `ableton.get_device`: on `Rim C78` (56 parameters, > 40), returned `parameters_compact: true` with index, name, value, and display only plus the `note`; passing `"parameters": "Volume"` returned the 1 full parameter (`parameters_compact` omitted). Pass.
+- `ableton.browse_library`: returned all 13 roots (`instruments` through `user_folders`). Live 12.4.17 sets `is_folder: false` on 10 of the 13 roots (`instruments`, `audio_effects`, etc.) and on loadable devices with presets (such as `Auto Filter`), while still exposing `children`. Updated `_search_browser` to descend via `_item_children` rather than gating on `is_folder`; after reloading, `query="Utility"` under `audio_effects` returned `CV Utility` and `Utility` (`visited: 1464`, `truncated: false`), and `query="Marimba Glassy"` under `instruments` returned `instruments/Collision/Mallets/Marimba Glassy.adv` (`visited: 5000`, `truncated: true`). Pass.
+- `ableton.load_browser_item`: loaded `audio_effects/Auto Filter` onto `3-Audio` (`devices_after` and `list_devices` immediately showed `Auto Filter`) and loaded `instruments/Drift` onto empty `2-MIDI`; a follow-up load of `instruments/Analog` without `confirm` refused with `confirmation_required` naming `Drift` and changed nothing. One `ableton.undo` restored each test track cleanly. Pass.
 
 ### 2026-11-08 (PR #61), Live 12.4.16 Suite, macOS 27.2
 

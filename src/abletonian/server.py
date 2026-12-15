@@ -14,10 +14,14 @@ from abletonian.adapters.base import (
     AdapterError,
     AdapterResponseError,
     Batch,
+    BrowseQuery,
+    BrowserLoad,
     ChainPropertiesChange,
     ClipColorChange,
     ClipGainChange,
     ClipNameChange,
+    ClipNotesQuery,
+    ClipNotesWrite,
     ClipQuery,
     DawAdapter,
     DeviceDelete,
@@ -26,6 +30,7 @@ from abletonian.adapters.base import (
     DeviceQuery,
     DeviceRead,
     LevelRead,
+    MidiClipCreate,
     MixerChange,
     ParameterChange,
     RackRef,
@@ -90,6 +95,8 @@ _BATCH_TYPES = {
         ClipGainChange,
         ClipColorChange,
         ClipNameChange,
+        MidiClipCreate,
+        ClipNotesWrite,
     )
 }
 
@@ -362,6 +369,13 @@ def build_mcp(
         name contains it (case-insensitive), or any of a list of names; omit it
         for all of them. Use this to check one value before or after setting
         it. Rack chains are listed by name and device count only.
+
+        A device with more than 40 parameters (Operator has about 250) is too
+        large to return in full, so when you give no parameters filter it
+        comes back in a short form: each parameter has only index, name, value
+        and display, and the result says "parameters_compact": true. Pass
+        parameters (a name or a list of names) to get min/max ranges and
+        options for just the ones you need.
         """
 
         wanted = tuple(parameters) if isinstance(parameters, list) else parameters
@@ -375,8 +389,9 @@ def build_mcp(
         clips the gain with its display text ("-3.0 dB"). Session View clips
         are not listed. Read-only: never changes the Live Set.
 
-        The index is what set_clip_gain, set_clip_color and set_clip_name take
-        as clip."""
+        MIDI clips show "is_midi": true. The index is what set_clip_gain,
+        set_clip_color, set_clip_name, get_clip_notes and write_clip_notes
+        take as clip."""
 
         return send("list_clips", ClipQuery(track=track))
 
@@ -436,6 +451,172 @@ def build_mcp(
         """
 
         return send("set_clip_name", ClipNameChange(track=track, clip=clip, name=name))
+
+    @mcp.tool(annotations=_op("get_clip_notes"))
+    def get_clip_notes(
+        track: int | str,
+        clip: StrictInt | str,
+        from_beats: float | None = None,
+        to_beats: float | None = None,
+    ) -> str:
+        """Read the notes of an Arrangement View MIDI clip. Read-only: never
+        changes the Live Set.
+
+        clip is the index from list_clips, or the clip's name if it is unique
+        on the track. Audio clips have no notes and are refused. Times are in
+        beats from the start of the clip: 1 beat is a quarter note, so in 4/4
+        a bar is 4 beats and bar 1 starts at beat 0. from_beats and to_beats
+        (both optional) read only that range; leave them out for the whole
+        clip.
+
+        Each note has pitch (0 to 127), name (Live's convention, where MIDI 60
+        is C3), start_beats, duration_beats, velocity and mute, sorted by start
+        then pitch. At most 1000 notes are returned; if there are more it says
+        "truncated": true and gives note_count for the whole range, so read a
+        smaller range. On a Drum Rack track the pitches are the pads: they are
+        plain note numbers, so the name is just the note, not the pad's name.
+        """
+
+        try:
+            request = ClipNotesQuery(
+                track=track, clip=clip, from_beats=from_beats, to_beats=to_beats
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was read."
+        return send("get_clip_notes", request)
+
+    @mcp.tool(annotations=_op("create_midi_clip"))
+    def create_midi_clip(
+        track: int | str,
+        start_beats: float,
+        length_beats: float,
+        name: str | None = None,
+        notes: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Create a new MIDI clip in Arrangement View on a MIDI track, and
+        optionally name it and fill it with notes. Additive; one Live undo
+        step. Needs a newer Live 12 version that can create arrangement
+        clips from a script; otherwise it says so and nothing changes.
+
+        start_beats is where the clip starts and length_beats how long it is
+        (at most 4096). Beats are quarter notes: in 4/4 a bar is 4 beats, and
+        bar 1 starts at beat 0, so bar 5 starts at beat 16. The track must be
+        a MIDI track and the spot must be free. notes use the same shape as
+        write_clip_notes (see it), with times in beats from the clip start.
+        If naming it or writing the notes fails, the new clip is removed
+        again. Returns the clip as list_clips shows it and notes_written.
+        """
+
+        try:
+            request = MidiClipCreate(
+                track=track,
+                start_beats=start_beats,
+                length_beats=length_beats,
+                name=name,
+                notes=tuple(notes) if notes is not None else None,
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("create_midi_clip", request)
+
+    @mcp.tool(annotations=_op("write_clip_notes"))
+    def write_clip_notes(
+        track: int | str,
+        clip: StrictInt | str,
+        notes: list[dict[str, Any]],
+        mode: Literal["add", "replace"] = "add",
+        confirm: StrictBool = False,
+    ) -> str:
+        """Write notes into an Arrangement View MIDI clip. Changes the Live
+        Set; one Live undo step.
+
+        clip is the index from list_clips, or the clip's name if it is unique
+        on the track; it must be a MIDI clip. notes is a list of at most 2000,
+        each {"pitch", "start_beats", "duration_beats", "velocity", "mute"}:
+        pitch is 0 to 127 or a note name such as "C3" or "F#1" (Live's
+        convention: MIDI 60 is C3); start_beats is from the clip start, 0 or
+        more; duration_beats is above 0; velocity is 1 to 127 (default 100);
+        mute is optional (default false). Beats are quarter notes: in 4/4 a
+        bar is 4 beats, and bar 1 starts at beat 0. A Drum Rack's pads are
+        plain pitches (a standard kick is often C1), so check the pad
+        layout with list_devices first. Every note is checked before any is
+        written, and an error names the bad note's position; notes that
+        start at or after the end of the clip are refused.
+
+        mode "add" (default) keeps the clip's notes. mode "replace" removes
+        every existing note first. If the clip already has notes, replace is
+        refused until you pass confirm=true; the refusal says how many would
+        go. Show the user that and pass confirm=true only if they agree.
+        Live's Undo brings the old notes back. Returns notes_written,
+        notes_removed and the clip's note_count afterwards.
+        """
+
+        try:
+            request = ClipNotesWrite(
+                track=track, clip=clip, notes=tuple(notes), mode=mode, confirm=confirm
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("write_clip_notes", request)
+
+    @mcp.tool(annotations=_op("browse_library"))
+    def browse_library(
+        path: str | None = None, query: str | None = None, limit: int = 50
+    ) -> str:
+        """Look through Live's browser (instruments, sounds, drums, audio and
+        MIDI effects, Max for Live, plugins, clips, samples, packs, the user
+        library, the project folder and user folders) to find something to
+        load. Read-only: never changes the Live Set or what is selected.
+
+        With no arguments it lists the top-level folders. path opens one: a
+        folder name followed by sub-folders joined with "/", for example
+        "drums", "sounds/Brass" or "user_library/Presets" ("Audio Effects"
+        works for audio_effects). With query it searches item names under
+        path (or everywhere if there is no path) for that text, ignoring
+        case; the search stops after 5,000 items or 2 seconds and says so
+        ("truncated": true), so give a path to search a smaller area.
+        limit is how many items to return (default 50, at most 200).
+
+        Each item has name, path, is_folder, is_loadable, is_device and uri.
+        Pass an item's path, exactly as shown, to load_browser_item. Only
+        items with is_loadable true can be loaded.
+        """
+
+        try:
+            request = BrowseQuery(path=path, query=query, limit=limit)
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was read."
+        return send("browse_library", request)
+
+    @mcp.tool(annotations=_op("load_browser_item"))
+    def load_browser_item(track: int | str, item: str, confirm: StrictBool = False) -> str:
+        """Load an item from Live's browser onto a track: a preset, an
+        instrument or effect rack, a sample, or a third-party plugin (VST or
+        AU). Use insert_device to add one of Live's own devices by name; use
+        this for everything else. Changes the Live Set; one Live undo step.
+
+        Find the item first with browse_library (browse or search), then pass
+        its path exactly as shown as item. The item must have is_loadable
+        true. If a track already has devices and the item is an instrument or
+        sound (anything outside Audio Effects and MIDI Effects), loading
+        replaces the track's current instrument, so it is refused until you
+        pass confirm=true; the refusal names the current devices. Show the
+        user what would be replaced and set confirm=true only if they agree.
+        On a track with no devices, or when loading an effect, no confirm is
+        needed. Live's Undo brings the old instrument back.
+
+        Items that are not devices and sit outside the device roots (samples,
+        clips, packs, user_library, current_project, user_folders) also need
+        confirm=true, even on a track with no devices, because loading them
+        may add or replace clips. Items marked is_device are exempt.
+
+        The result lists the track's devices before and after. Live may finish
+        loading a moment after this returns, so call list_devices to confirm;
+        a warning says when nothing visible changed yet. The track you name
+        is selected only for the load; the earlier selection is put back.
+        """
+
+        return send("load_browser_item", BrowserLoad(track=track, item=item, confirm=confirm))
 
     @mcp.tool(annotations=_op("read_levels"))
     def read_levels(
@@ -700,7 +881,8 @@ def build_mcp(
         ableton.set_chain_properties, ableton.set_mixer, ableton.insert_device,
         ableton.create_return_track, ableton.create_track, ableton.delete_device
         (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain,
-        ableton.set_clip_color, ableton.set_clip_name.
+        ableton.set_clip_color, ableton.set_clip_name, ableton.create_midi_clip,
+        ableton.write_clip_notes (mode "replace" needs "confirm": true).
         params use the same names as the matching tools. The batch stops at the
         first failure and reports what completed.
 

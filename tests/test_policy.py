@@ -37,6 +37,11 @@ TOOL_OPERATIONS = {
     "set_clip_gain": "set_clip_gain",
     "set_clip_color": "set_clip_color",
     "set_clip_name": "set_clip_name",
+    "get_clip_notes": "get_clip_notes",
+    "create_midi_clip": "create_midi_clip",
+    "write_clip_notes": "write_clip_notes",
+    "browse_library": "browse_library",
+    "load_browser_item": "load_browser_item",
     "read_levels": "read_levels",
     "set_device_parameter": "set_device_parameter",
     "set_track_output_routing": "set_track_output_routing",
@@ -271,6 +276,103 @@ class CreateTrackOperationTests(unittest.TestCase):
         result = asyncio.run(mcp.call_tool("create_track", {"kind": "midi"}))
         text = result.content[0].text  # type: ignore[attr-defined]
         self.assertIn("cannot create track", text)
+        self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
+
+
+class BrowserOperationTests(unittest.TestCase):
+    """RFC 0005, issue #51."""
+
+    def test_browse_is_read_only(self) -> None:
+        operation = OPERATIONS["browse_library"]
+        self.assertIs(operation.safety_class, SafetyClass.READ_ONLY)
+        self.assertEqual(operation.capability, "browse_library")
+        self.assertTrue(operation.annotations().read_only_hint)
+
+    def test_load_is_transformative_and_not_batchable(self) -> None:
+        operation = OPERATIONS["load_browser_item"]
+        self.assertIs(operation.safety_class, SafetyClass.TRANSFORMATIVE)
+        self.assertEqual(operation.capability, "load_browser_item")
+        self.assertFalse(operation.annotations().read_only_hint)
+        with self.assertRaisesRegex(ValueError, "unsupported method"):
+            parse_batch([{"method": "ableton.load_browser_item", "params": {}}])
+
+    def test_an_older_script_without_the_capability_is_refused_locally(self) -> None:
+        bridge = Bridge({"daw.health": HEALTH})
+        mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+        asyncio.run(mcp.call_tool("check_bridge_health", {}))
+        for tool, args in (
+            ("browse_library", {}),
+            ("load_browser_item", {"track": 0, "item": "sounds/Pads/Warm Pad"}),
+        ):
+            with self.subTest(tool=tool):
+                text = asyncio.run(mcp.call_tool(tool, args)).content[0].text  # type: ignore[attr-defined]
+                self.assertIn("Not supported", text)
+        self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
+
+
+class MidiOperationTests(unittest.TestCase):
+    """RFC 0006, issue #48."""
+
+    def test_safety_classes_and_batch_parsing(self) -> None:
+        self.assertIs(OPERATIONS["get_clip_notes"].safety_class, SafetyClass.READ_ONLY)
+        self.assertIs(OPERATIONS["create_midi_clip"].safety_class, SafetyClass.ADDITIVE)
+        self.assertIs(OPERATIONS["write_clip_notes"].safety_class, SafetyClass.TRANSFORMATIVE)
+
+        create_op, write_op = parse_batch(
+            [
+                {
+                    "method": "ableton.create_midi_clip",
+                    "params": {"track": 0, "start_beats": 0, "length_beats": 4},
+                },
+                {
+                    "method": "ableton.write_clip_notes",
+                    "params": {
+                        "track": 0,
+                        "clip": 0,
+                        "notes": [{"pitch": "C3", "start_beats": 0, "duration_beats": 1}],
+                    },
+                },
+            ]
+        )
+        self.assertEqual(create_op.OPERATION, "create_midi_clip")
+        self.assertEqual(write_op.OPERATION, "write_clip_notes")
+
+    def test_unconfirmed_replace_in_batch_sends_nothing(self) -> None:
+        bridge = Bridge()
+        text = call_tool(
+            bridge,
+            "apply_batch",
+            {
+                "operations": [
+                    {"method": "ableton.set_mixer", "params": {"track": 0, "mute": True}},
+                    {
+                        "method": "ableton.write_clip_notes",
+                        "params": {
+                            "track": 0,
+                            "clip": 0,
+                            "mode": "replace",
+                            "notes": [{"pitch": 60, "start_beats": 0, "duration_beats": 1}],
+                        },
+                    },
+                ]
+            },
+        )
+        self.assertIn('operation 1 (ableton.write_clip_notes) with mode "replace" needs', text)
+        self.assertEqual(bridge.calls, [])
+
+    def test_an_older_script_without_capabilities_is_refused_locally(self) -> None:
+        bridge = Bridge({"daw.health": HEALTH})
+        mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+        asyncio.run(mcp.call_tool("check_bridge_health", {}))
+        note = {"pitch": 60, "start_beats": 0, "duration_beats": 1}
+        for tool, args in (
+            ("get_clip_notes", {"track": 0, "clip": 0}),
+            ("create_midi_clip", {"track": 0, "start_beats": 0, "length_beats": 4}),
+            ("write_clip_notes", {"track": 0, "clip": 0, "notes": [note]}),
+        ):
+            with self.subTest(tool=tool):
+                text = asyncio.run(mcp.call_tool(tool, args)).content[0].text  # type: ignore[attr-defined]
+                self.assertIn("Not supported", text)
         self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
 
 

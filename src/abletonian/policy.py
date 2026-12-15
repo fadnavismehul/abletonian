@@ -23,6 +23,7 @@ from mcp.types import ToolAnnotations
 from abletonian.adapters.base import (
     AdapterError,
     Batch,
+    ClipNotesWrite,
     DawAdapter,
     DeviceDelete,
     UndoRequest,
@@ -102,6 +103,15 @@ def _batch_confirm(batch: Batch) -> str | None:
                 f"operation {position} (ableton.delete_device) needs \"confirm\": true "
                 "inside a batch; nothing was changed"
             )
+        if (
+            isinstance(operation, ClipNotesWrite)
+            and operation.mode == "replace"
+            and operation.confirm is not True
+        ):
+            return (
+                f"operation {position} (ableton.write_clip_notes) with mode \"replace\" needs "
+                "\"confirm\": true inside a batch; nothing was changed"
+            )
     return None
 
 
@@ -110,6 +120,8 @@ _OPERATIONS = (
     Operation("list_devices", SafetyClass.READ_ONLY, "list_devices"),
     Operation("get_device", SafetyClass.READ_ONLY, "get_device"),
     Operation("list_clips", SafetyClass.READ_ONLY, "list_clips"),
+    Operation("browse_library", SafetyClass.READ_ONLY, "browse_library"),
+    Operation("get_clip_notes", SafetyClass.READ_ONLY, "get_clip_notes"),
     Operation("get_selected_rack_macros", SafetyClass.READ_ONLY, "read_rack_macros"),
     Operation("plan_drum_rack_extraction", SafetyClass.READ_ONLY, "plan_drum_rack_extraction"),
     # The first realtime read: samples meters over seconds of playback.
@@ -145,9 +157,17 @@ _OPERATIONS = (
     Operation("set_clip_gain", SafetyClass.TRANSFORMATIVE, "set_clip_gain", repeatable=True),
     Operation("set_clip_color", SafetyClass.TRANSFORMATIVE, "set_clip_color", repeatable=True),
     Operation("set_clip_name", SafetyClass.TRANSFORMATIVE, "set_clip_name", repeatable=True),
+    # Loading can replace a track's instrument; the Remote Script asks for
+    # confirm=true in that case (it alone knows what is on the track).
+    Operation("load_browser_item", SafetyClass.TRANSFORMATIVE, "load_browser_item"),
     Operation("insert_device", SafetyClass.ADDITIVE, "insert_device"),
     Operation("create_return_track", SafetyClass.ADDITIVE, "create_return_track"),
     Operation("create_track", SafetyClass.ADDITIVE, "create_track"),
+    Operation("create_midi_clip", SafetyClass.ADDITIVE, "create_midi_clip"),
+    # mode "replace" removes notes: with notes in the clip it needs confirm=true,
+    # which the Remote Script checks (it alone can count the notes). In a
+    # batch every replace needs confirm (_batch_confirm).
+    Operation("write_clip_notes", SafetyClass.TRANSFORMATIVE, "write_clip_notes"),
     # Without confirm, delete_device is a preview: Live reports what would go.
     Operation(
         "delete_device",

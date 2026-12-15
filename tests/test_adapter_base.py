@@ -8,13 +8,17 @@ from abletonian.adapters.base import (
     ClipColorChange,
     ClipGainChange,
     ClipNameChange,
+    ClipNotesQuery,
+    ClipNotesWrite,
     DawAdapter,
     DeviceDelete,
     DeviceInsert,
+    MidiClipCreate,
     MixerChange,
     TrackQuery,
     UndoRequest,
     UnsupportedOperation,
+    _check_note_list,
 )
 
 HEALTH = {
@@ -142,6 +146,51 @@ class ClipNameChangeTests(unittest.TestCase):
             ClipNameChange(track=1, clip="#2", name="").params(),
             {"track": 1, "clip": "#2", "name": ""},
         )
+
+
+class MidiRequestTests(unittest.TestCase):
+    def test_clip_notes_query_validation(self) -> None:
+        q = ClipNotesQuery(track=0, clip="Riff", from_beats=0.0, to_beats=4.0)
+        self.assertEqual(
+            q.params(),
+            {"track": 0, "clip": "Riff", "from_beats": 0.0, "to_beats": 4.0},
+        )
+        for bad in (
+            {"track": 0, "clip": True},
+            {"track": 0, "clip": 0, "from_beats": -1},
+            {"track": 0, "clip": 0, "from_beats": 4, "to_beats": 4},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ClipNotesQuery(**bad)  # type: ignore[arg-type]
+
+    def test_midi_clip_create_validation(self) -> None:
+        note = {"pitch": "C3", "start_beats": 0, "duration_beats": 1}
+        req = MidiClipCreate(track=1, start_beats=0, length_beats=4, name="Riff", notes=(note,))
+        self.assertEqual(req.params()["notes"], [note])
+        for bad in (
+            {"track": 1, "start_beats": -1, "length_beats": 4},
+            {"track": 1, "start_beats": 0, "length_beats": 0},
+            {"track": 1, "start_beats": 0, "length_beats": 5000},
+            {"track": 1, "start_beats": 0, "length_beats": 4, "notes": []},
+            {"track": 1, "start_beats": 0, "length_beats": 4, "notes": "bad"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                MidiClipCreate(**bad)  # type: ignore[arg-type]
+
+    def test_clip_notes_write_validation(self) -> None:
+        note = {"pitch": 60, "start_beats": 0, "duration_beats": 1}
+        req = ClipNotesWrite(track=0, clip=0, notes=(note,), mode="replace", confirm=True)
+        self.assertEqual(req.params()["confirm"], True)
+        self.assertEqual(req.params()["mode"], "replace")
+        for bad in (
+            {"track": 0, "clip": False, "notes": (note,)},
+            {"track": 0, "clip": 0, "notes": (note,), "mode": "overwrite"},
+            {"track": 0, "clip": 0, "notes": (note,), "confirm": "true"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ClipNotesWrite(**bad)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            _check_note_list([{"pitch": 60}] * 2001)
 
 
 class HealthTests(unittest.TestCase):
