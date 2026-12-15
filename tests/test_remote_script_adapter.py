@@ -10,6 +10,8 @@ from abletonian.adapters.base import (
     BrowserLoad,
     ChainPropertiesChange,
     ClipGainChange,
+    ClipNotesQuery,
+    ClipNotesWrite,
     ClipQuery,
     DawAdapter,
     DeviceDelete,
@@ -17,6 +19,7 @@ from abletonian.adapters.base import (
     DevicePropertiesChange,
     DeviceQuery,
     DeviceRead,
+    MidiClipCreate,
     MixerChange,
     ParameterChange,
     RackRef,
@@ -492,6 +495,45 @@ class BrowserWireTests(unittest.TestCase):
             fake.browse_library(BrowseQuery())
         with self.assertRaises(UnsupportedOperation):
             fake.load_browser_item(BrowserLoad(track=0, item="x/y"))
+
+
+class MidiAdapterTests(unittest.TestCase):
+    def test_midi_methods_send_expected_wire_calls(self) -> None:
+        bridge = RecordingBridge()
+        adapter = RemoteScriptAdapter(bridge)
+        note = {"pitch": "C3", "start_beats": 0, "duration_beats": 1}
+
+        adapter.get_clip_notes(ClipNotesQuery(track=1, clip=0, from_beats=0.0, to_beats=4.0))
+        adapter.create_midi_clip(
+            MidiClipCreate(track=1, start_beats=0, length_beats=4, name="Riff", notes=(note,))
+        )
+        adapter.write_clip_notes(
+            ClipNotesWrite(track=1, clip=0, notes=(note,), mode="replace", confirm=True)
+        )
+
+        self.assertEqual(
+            bridge.calls,
+            [
+                (
+                    "ableton.get_clip_notes",
+                    {"track": 1, "clip": 0, "from_beats": 0.0, "to_beats": 4.0},
+                ),
+                (
+                    "ableton.create_midi_clip",
+                    {
+                        "track": 1,
+                        "start_beats": 0,
+                        "length_beats": 4,
+                        "name": "Riff",
+                        "notes": [note],
+                    },
+                ),
+                (
+                    "ableton.write_clip_notes",
+                    {"track": 1, "clip": 0, "notes": [note], "mode": "replace", "confirm": True},
+                ),
+            ],
+        )
 
 
 if __name__ == "__main__":

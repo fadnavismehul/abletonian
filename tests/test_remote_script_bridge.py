@@ -498,7 +498,8 @@ class BridgeSurfaceDrumRackWorkflowTests(unittest.TestCase):
         self.assertIn("plan_drum_rack_extraction", health["capabilities"])
         self.assertIn("scaffold_drum_rack_extraction", health["capabilities"])
         self.assertIn("execute_drum_rack_extraction", health["capabilities"])
-        self.assertIn("write_midi_notes", health["unsupported_capabilities"])
+        self.assertNotIn("write_midi_notes", health["unsupported_capabilities"])
+        self.assertIn("write_clip_notes", health["capabilities"])
 
     def test_health_advertises_every_policy_operation(self) -> None:
         from abletonian.policy import OPERATIONS

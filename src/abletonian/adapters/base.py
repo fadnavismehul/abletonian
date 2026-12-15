@@ -13,6 +13,7 @@ validated before the server builds on it.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, Protocol, runtime_checkable
@@ -165,6 +166,41 @@ class BrowseQuery(_Request):
             raise ValueError(f"limit must be from 1 to {self.MAX_LIMIT}, got {self.limit}")
 
 
+@dataclass(frozen=True)
+class ClipNotesQuery(_Request):
+    """The notes of an arrangement MIDI clip, optionally within a range of beats."""
+
+    OPERATION: ClassVar[str] = "get_clip_notes"
+
+    track: TrackRef
+    clip: int | str
+    from_beats: float | None = None
+    to_beats: float | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.clip, bool) or not isinstance(self.clip, (int, str)):
+            raise ValueError("clip must be a clip index or name")
+        if self.from_beats is not None and (
+            isinstance(self.from_beats, bool)
+            or not isinstance(self.from_beats, (int, float))
+            or not math.isfinite(self.from_beats)
+            or self.from_beats < 0
+        ):
+            raise ValueError("from_beats must be 0 or greater")
+        if self.to_beats is not None and (
+            isinstance(self.to_beats, bool)
+            or not isinstance(self.to_beats, (int, float))
+            or not math.isfinite(self.to_beats)
+        ):
+            raise ValueError("to_beats must be a number")
+        if (
+            self.from_beats is not None
+            and self.to_beats is not None
+            and self.to_beats <= self.from_beats
+        ):
+            raise ValueError("to_beats must be greater than from_beats")
+
+
 # Realtime reads: they take wall-clock time and depend on playback, but do
 # not change the Set or the transport.
 
@@ -262,6 +298,98 @@ class ClipGainChange(_Request):
         value = self.gain_db
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
             raise ValueError("gain_db must be a number of dB or text such as '-3 dB'")
+
+
+def _check_note_list(notes: Any) -> tuple[Mapping[str, Any], ...]:
+    """Shape check for a ``notes`` argument; the Remote Script checks each note."""
+
+    if isinstance(notes, (str, bytes)) or not isinstance(notes, (list, tuple)) or not notes:
+        raise ValueError("notes must be a non-empty list of notes")
+    if len(notes) > MAX_NOTES_PER_CALL:
+        raise ValueError(
+            f"at most {MAX_NOTES_PER_CALL} notes can be written in one call, got {len(notes)}"
+        )
+    for position, note in enumerate(notes):
+        if not isinstance(note, Mapping):
+            raise ValueError(f"note {position} must be an object")
+    return tuple(notes)
+
+
+# Matches MAX_NOTES_WRITTEN / MAX_MIDI_CLIP_BEATS in live_ops.py, which checks again.
+MAX_NOTES_PER_CALL = 2000
+MAX_MIDI_CLIP_BEATS = 4096.0
+
+
+@dataclass(frozen=True)
+class MidiClipCreate(_Request):
+    """Create an arrangement MIDI clip, optionally named and filled with notes."""
+
+    OPERATION: ClassVar[str] = "create_midi_clip"
+
+    track: TrackRef
+    start_beats: float
+    length_beats: float
+    name: str | None = None
+    notes: tuple[Mapping[str, Any], ...] | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.start_beats, bool)
+            or not isinstance(self.start_beats, (int, float))
+            or not math.isfinite(self.start_beats)
+            or self.start_beats < 0
+        ):
+            raise ValueError("start_beats must be 0 or greater")
+        if (
+            isinstance(self.length_beats, bool)
+            or not isinstance(self.length_beats, (int, float))
+            or not math.isfinite(self.length_beats)
+            or not 0 < self.length_beats <= MAX_MIDI_CLIP_BEATS
+        ):
+            raise ValueError(f"length_beats must be above 0 and at most {MAX_MIDI_CLIP_BEATS:g}")
+        if self.name is not None and not isinstance(self.name, str):
+            raise ValueError("name must be text")
+        if self.notes is not None:
+            object.__setattr__(self, "notes", _check_note_list(self.notes))
+
+    def params(self) -> dict[str, Any]:
+        out = super().params()
+        if self.notes is not None:
+            out["notes"] = [dict(note) for note in self.notes]
+        return out
+
+
+@dataclass(frozen=True)
+class ClipNotesWrite(_Request):
+    """Add notes to a MIDI clip, or replace its notes (mode "replace" needs confirm)."""
+
+    OPERATION: ClassVar[str] = "write_clip_notes"
+
+    track: TrackRef
+    clip: int | str
+    notes: tuple[Mapping[str, Any], ...]
+    mode: str = "add"
+    confirm: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.clip, bool) or not isinstance(self.clip, (int, str)):
+            raise ValueError("clip must be a clip index or name")
+        object.__setattr__(self, "notes", _check_note_list(self.notes))
+        if self.mode not in ("add", "replace"):
+            raise ValueError(f"mode must be 'add' or 'replace', got {self.mode!r}")
+        if not isinstance(self.confirm, bool):
+            raise ValueError("confirm must be true or false")
+
+    def params(self) -> dict[str, Any]:
+        # Send confirm explicitly, as DeviceDelete does, so the request says
+        # what it means.
+        return {
+            "track": self.track,
+            "clip": self.clip,
+            "notes": [dict(note) for note in self.notes],
+            "mode": self.mode,
+            "confirm": self.confirm is True,
+        }
 
 
 @dataclass(frozen=True)
@@ -388,6 +516,8 @@ Change = (
     | DeviceDelete
     | SidechainChange
     | ClipGainChange
+    | MidiClipCreate
+    | ClipNotesWrite
 )
 
 CHANGE_TYPES: tuple[type[_Request], ...] = (
@@ -403,6 +533,8 @@ CHANGE_TYPES: tuple[type[_Request], ...] = (
     DeviceDelete,
     SidechainChange,
     ClipGainChange,
+    MidiClipCreate,
+    ClipNotesWrite,
 )
 
 
@@ -518,6 +650,8 @@ class DawAdapter(Protocol):
 
     def browse_library(self, query: BrowseQuery) -> dict[str, Any]: ...
 
+    def get_clip_notes(self, query: ClipNotesQuery) -> dict[str, Any]: ...
+
     def plan_drum_rack_extraction(self) -> dict[str, Any]: ...
 
     # Realtime read: samples meters over time; must not change the Set or transport.
@@ -549,6 +683,10 @@ class DawAdapter(Protocol):
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]: ...
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]: ...
+
+    def create_midi_clip(self, change: MidiClipCreate) -> dict[str, Any]: ...
+
+    def write_clip_notes(self, change: ClipNotesWrite) -> dict[str, Any]: ...
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]: ...
 
