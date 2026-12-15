@@ -8,14 +8,16 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictInt
 
 from abletonian.adapters.base import (
     AdapterError,
     AdapterResponseError,
     Batch,
     ChainPropertiesChange,
+    ClipColorChange,
     ClipGainChange,
+    ClipNameChange,
     ClipQuery,
     DawAdapter,
     DeviceDelete,
@@ -86,6 +88,8 @@ _BATCH_TYPES = {
         DeviceDelete,
         SidechainChange,
         ClipGainChange,
+        ClipColorChange,
+        ClipNameChange,
     )
 }
 
@@ -112,7 +116,7 @@ def parse_batch(operations: list[dict[str, Any]]) -> tuple[Any, ...]:
             raise ValueError(f"operation {position}: params must be an object")
         try:
             parsed.append(kind(**{k: v for k, v in params.items() if v is not None}))
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"operation {position} ({method}): {exc}") from exc
     return tuple(parsed)
 
@@ -186,6 +190,24 @@ def build_mcp(
             return f"Bridge unavailable: {exc}"
         return json.dumps(dict(health.raw), indent=2)
 
+    @mcp.tool(annotations=_op("reload_remote_script"))
+    def reload_remote_script() -> str:
+        """Reload the Remote Script's live_ops.py inside Live, without the
+        Control Surface None-and-back switch. The Set is not changed.
+
+        The bridge also reloads live_ops.py by itself on the next request
+        after the file changes, so this is for checking the reload worked
+        (it lists the methods now loaded). bridge_server.py changes still
+        need the manual switch; the result says when that is the case.
+        """
+
+        return run(
+            "reload_remote_script",
+            None,
+            daw.reload_remote_script,
+            prefix="Could not reload the Remote Script",
+        )
+
     @mcp.tool(annotations=READ_ONLY)
     def lookup_ableton_manual(query: str, live_version: str = "12") -> str:
         """Return cited Ableton manual context for an indexed workflow query."""
@@ -236,9 +258,7 @@ def build_mcp(
             prefix="Bridge unavailable",
         )
 
-    def run(
-        name: str, request: Any, call: Any, prefix: str = "Bridge error"
-    ) -> str:
+    def run(name: str, request: Any, call: Any, prefix: str = "Bridge error") -> str:
         """Run one DAW operation through the policy and format the result."""
 
         try:
@@ -355,7 +375,8 @@ def build_mcp(
         clips the gain with its display text ("-3.0 dB"). Session View clips
         are not listed. Read-only: never changes the Live Set.
 
-        The index is what set_clip_gain takes as clip."""
+        The index is what set_clip_gain, set_clip_color and set_clip_name take
+        as clip."""
 
         return send("list_clips", ClipQuery(track=track))
 
@@ -374,6 +395,47 @@ def build_mcp(
         """
 
         return send("set_clip_gain", ClipGainChange(track=track, clip=clip, gain_db=gain_db))
+
+    @mcp.tool(annotations=_op("set_clip_color"))
+    def set_clip_color(
+        track: int | str,
+        clip: StrictInt | str | None = None,
+        all: StrictBool | None = None,
+        color: str | None = None,
+        color_index: int | None = None,
+        match_track: StrictBool | None = None,
+    ) -> str:
+        """Color Arrangement View clips. Changes the Live Set; one Live undo step.
+
+        Pick the clips with clip (the index from list_clips, or a unique clip
+        name) or all=true for every clip on the track; send exactly one of
+        them. Pick the color with exactly one of color ("#RRGGBB", which Live
+        snaps to the nearest palette color), color_index (a palette slot) or
+        match_track=true (copy the track's own color_index). Returns each
+        clip's color before and after.
+        """
+
+        return send(
+            "set_clip_color",
+            ClipColorChange(
+                track=track,
+                clip=clip,
+                all=all,
+                color=color,
+                color_index=color_index,
+                match_track=match_track,
+            ),
+        )
+
+    @mcp.tool(annotations=_op("set_clip_name"))
+    def set_clip_name(track: int | str, clip: StrictInt | str, name: str) -> str:
+        """Rename an Arrangement View clip. Changes the Live Set; one Live undo step.
+
+        clip is the index from list_clips (or "#N"), or a unique clip name on
+        the track. name is the new clip name (may be empty).
+        """
+
+        return send("set_clip_name", ClipNameChange(track=track, clip=clip, name=name))
 
     @mcp.tool(annotations=_op("read_levels"))
     def read_levels(
@@ -614,9 +676,7 @@ def build_mcp(
 
         return send(
             "create_track",
-            TrackCreate(
-                kind=kind, name=name, index=index, color_index=color_index, color=color
-            ),
+            TrackCreate(kind=kind, name=name, index=index, color_index=color_index, color=color),
         )
 
     @mcp.tool(annotations=_op("delete_device"))
@@ -639,7 +699,8 @@ def build_mcp(
         ableton.set_track_properties, ableton.set_device_properties,
         ableton.set_chain_properties, ableton.set_mixer, ableton.insert_device,
         ableton.create_return_track, ableton.create_track, ableton.delete_device
-        (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain.
+        (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain,
+        ableton.set_clip_color, ableton.set_clip_name.
         params use the same names as the matching tools. The batch stops at the
         first failure and reports what completed.
 

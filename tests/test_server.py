@@ -11,6 +11,7 @@ from abletonian.adapters.fake import (
     FakeRackMacro,
     FakeTrack,
 )
+from abletonian.bridge.client import BridgeConnectionError, BridgeRefusedError
 from abletonian.config import AbletonianConfig
 from abletonian.server import build_mcp
 
@@ -404,6 +405,61 @@ class ToolAnnotationTests(unittest.TestCase):
         self.assertFalse(self.tools["insert_device"].annotations.idempotent_hint)
 
 
+class ReloadToolTests(unittest.TestCase):
+    def test_reload_tool_sends_daw_reload(self) -> None:
+        bridge = PassthroughBridge()
+        mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+
+        asyncio.run(mcp.call_tool("reload_remote_script", {}))
+
+        self.assertIn("daw.reload", [method for method, _params in bridge.requests])
+
+    def test_reload_tool_formats_adapter_errors(self) -> None:
+        class FailingBridge:
+            def __init__(self, exc: Exception) -> None:
+                self.exc = exc
+
+            def request(
+                self, _method: str, _params: dict[str, object] | None = None
+            ) -> dict[str, object]:
+                raise self.exc
+
+        for exc in (
+            BridgeConnectionError("could not connect to 127.0.0.1:39877"),
+            BridgeRefusedError(
+                "live_error: syntax error", code="live_error", message="syntax error"
+            ),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                mcp = build_mcp(AbletonianConfig(), bridge=FailingBridge(exc))
+                text = tool_text(asyncio.run(mcp.call_tool("reload_remote_script", {})))
+                self.assertIn("Could not reload the Remote Script:", text)
+
+    def test_reload_tool_refuses_when_health_lacks_capability(self) -> None:
+        class OldHealthBridge:
+            def __init__(self) -> None:
+                self.requests: list[str] = []
+
+            def request(
+                self, method: str, _params: dict[str, object] | None = None
+            ) -> dict[str, object]:
+                self.requests.append(method)
+                return {
+                    "target_daw": "ableton",
+                    "adapter_type": "ableton_remote_script",
+                    "adapter_version": "0.7.2",
+                    "protocol_version": "abletonian.bridge.v2",
+                    "capabilities": ["list_tracks"],
+                }
+
+        bridge = OldHealthBridge()
+        mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+        asyncio.run(mcp.call_tool("check_bridge_health", {}))
+        text = tool_text(asyncio.run(mcp.call_tool("reload_remote_script", {})))
+        self.assertIn("Not supported", text)
+        self.assertEqual(bridge.requests, ["daw.health"])
+
+
 class OldScriptBridge(PassthroughBridge):
     """A Remote Script from before per-step undo: ignores atomic and count."""
 
@@ -542,3 +598,90 @@ class ClipToolTests(unittest.TestCase):
         ]
         asyncio.run(self.mcp.call_tool("apply_batch", {"operations": operations}))
         self.assertEqual(self.bridge.requests, [("ableton.batch", {"operations": operations})])
+
+    def test_set_clip_color_is_a_changing_tool_and_reaches_the_bridge(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        self.assertFalse(tools["set_clip_color"].annotations.read_only_hint)
+
+        asyncio.run(
+            self.mcp.call_tool("set_clip_color", {"track": 1, "clip": 0, "color": "#FF0000"})
+        )
+        asyncio.run(
+            self.mcp.call_tool(
+                "set_clip_color", {"track": "Bass", "all": True, "match_track": True}
+            )
+        )
+
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.set_clip_color", {"track": 1, "clip": 0, "color": "#FF0000"}),
+                ("ableton.set_clip_color", {"track": "Bass", "all": True, "match_track": True}),
+            ],
+        )
+
+    def test_set_clip_color_refuses_an_unclear_request(self) -> None:
+        try:
+            asyncio.run(self.mcp.call_tool("set_clip_color", {"track": 1, "color_index": 2}))
+        except Exception:  # noqa: BLE001 - the tool error type is the framework's
+            pass
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_set_clip_color_can_be_batched(self) -> None:
+        operations = [
+            {
+                "method": "ableton.set_clip_color",
+                "params": {"track": 1, "all": True, "color_index": 5},
+            }
+        ]
+        asyncio.run(self.mcp.call_tool("apply_batch", {"operations": operations}))
+        self.assertEqual(self.bridge.requests, [("ableton.batch", {"operations": operations})])
+
+    def test_set_clip_name_reaches_the_bridge_and_can_be_batched(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        self.assertFalse(tools["set_clip_name"].annotations.read_only_hint)
+        self.assertTrue(tools["set_clip_name"].annotations.idempotent_hint)
+
+        asyncio.run(
+            self.mcp.call_tool("set_clip_name", {"track": "Bass", "clip": 0, "name": "Intro"})
+        )
+        operations = [
+            {
+                "method": "ableton.set_clip_name",
+                "params": {"track": "Bass", "clip": 0, "name": "Verse"},
+            }
+        ]
+        asyncio.run(self.mcp.call_tool("apply_batch", {"operations": operations}))
+
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.set_clip_name", {"track": "Bass", "clip": 0, "name": "Intro"}),
+                ("ableton.batch", {"operations": operations}),
+            ],
+        )
+
+    def test_set_clip_name_rejects_bad_input_before_the_bridge(self) -> None:
+        for bad in ({"track": 1, "clip": True, "name": "X"}, {"track": 1, "clip": 0, "name": 3}):
+            with self.subTest(bad=bad):
+                try:
+                    asyncio.run(self.mcp.call_tool("set_clip_name", bad))
+                except Exception:  # noqa: BLE001 - the tool error type is the framework's
+                    pass
+        text = tool_text(
+            asyncio.run(
+                self.mcp.call_tool(
+                    "apply_batch",
+                    {
+                        "operations": [
+                            {
+                                "method": "ableton.set_clip_name",
+                                "params": {"track": 1, "clip": 0, "name": 3},
+                            }
+                        ]
+                    },
+                )
+            )
+        )
+        self.assertIn("Nothing was changed.", text)
+        self.assertEqual(self.bridge.requests, [])

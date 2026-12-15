@@ -40,6 +40,8 @@ BATCHABLE_METHODS = (
     "ableton.delete_device",
     "ableton.set_device_sidechain",
     "ableton.set_clip_gain",
+    "ableton.set_clip_color",
+    "ableton.set_clip_name",
 )
 
 
@@ -531,6 +533,156 @@ def set_clip_gain(song, params):
         "before": before,
         "after": _clip_gain_payload(clip),
         **({"note": note} if note else {}),
+    }
+
+
+def set_clip_color(song, params):
+    """Set the color of one arrangement clip, or all of a track's. Transformative.
+
+    ``track`` is the usual track ref. Pick the clips with ``clip`` (an index
+    from list_clips, ``"#3"`` or a unique name) or ``all: true``, and the color
+    with exactly one of ``color`` ("#RRGGBB", which Live snaps to its palette),
+    ``color_index`` (a palette slot) or ``match_track: true`` (the track's own
+    ``color_index``). Uses ``Clip.color`` and ``Clip.color_index`` (Cycling '74
+    LOM docs). Not checked in Live: that setting ``color_index`` on a clip
+    inside an Arrangement track takes effect at once. Every clip is checked
+    before any is written, and if a write fails the clips already written are
+    put back.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    every, rgb, color_index, match_track = _check_clip_color_params(params)
+    if match_track:
+        color_index = _get(track, "color_index")
+        if color_index is None:
+            raise NotSupported(
+                f"track '{_str(track.name)}' reports no color_index to match",
+                "Send color or color_index instead.",
+            )
+        color_index = int(color_index)
+
+    if every:
+        targets = list(enumerate(_arrangement_clips(track, kind)))
+        if not targets:
+            raise NotFound(f"track '{_str(track.name)}' has no arrangement clips", CLIP_HINT)
+    else:
+        targets = [resolve_clip(track, kind, params["clip"])]
+
+    before = [_clip_color_payload(i, clip) for i, clip in targets]
+    applied = []
+    try:
+        for (_i, clip), old in zip(targets, before, strict=True):
+            if rgb is not None:
+                clip.color = rgb
+            else:
+                clip.color_index = color_index
+            applied.append((clip, old))
+    except Exception as exc:
+        failed = []
+        for clip, old in reversed(applied):
+            try:
+                if old["color_index"] is not None:
+                    clip.color_index = old["color_index"]
+                elif old["color"] is not None:
+                    clip.color = _parse_color(old["color"])
+            except Exception:
+                failed.append(old["name"])
+        if failed:
+            suffix = f" Putting the colors back failed for: {', '.join(failed)}; press Undo."
+        elif applied:
+            suffix = " The clips already changed were put back."
+        else:
+            suffix = " Nothing was changed."
+        raise LiveOpsError(f"could not set the clip color: {exc}.{suffix}") from exc
+    return {
+        "track": _track_ref_payload(kind, index, track),
+        "clips": [
+            {
+                "index": i,
+                "name": _str(clip.name),
+                "before": old,
+                "after": _clip_color_payload(i, clip),
+            }
+            for (i, clip), old in zip(targets, before, strict=True)
+        ],
+    }
+
+
+def _check_clip_color_params(params):
+    """Validate ``set_clip_color`` arguments without touching Live objects."""
+
+    every = params.get("all")
+    if every is not None and not isinstance(every, bool):
+        raise InvalidValue("'all' must be true or false")
+    clip = params.get("clip")
+    if clip is not None and (isinstance(clip, bool) or not isinstance(clip, (int, str))):
+        raise InvalidValue("clip must be an index or a name", CLIP_HINT)
+    if (clip is not None) == bool(every):
+        raise InvalidValue(
+            "send exactly one of 'clip' (one arrangement clip) or 'all': true (every clip "
+            "on the track)",
+            CLIP_HINT,
+        )
+    match_track = params.get("match_track")
+    if match_track is not None and not isinstance(match_track, bool):
+        raise InvalidValue("'match_track' must be true or false")
+    color_index = params.get("color_index")
+    if color_index is not None and (
+        isinstance(color_index, bool) or not isinstance(color_index, int)
+    ):
+        raise InvalidValue(f"color_index must be a whole number, got '{color_index}'")
+    chosen = [
+        name
+        for name, value in (
+            ("color", params.get("color")),
+            ("color_index", color_index),
+            ("match_track", True if match_track else None),
+        )
+        if value is not None
+    ]
+    if len(chosen) != 1:
+        raise InvalidValue(
+            "send exactly one of 'color' (\"#RRGGBB\"), 'color_index' or 'match_track': true"
+        )
+    rgb = _parse_color(params["color"]) if chosen[0] == "color" else None
+    return every, rgb, color_index, bool(match_track)
+
+
+def _check_clip_name(params):
+    name = params.get("name")
+    if not isinstance(name, str):
+        raise InvalidValue("'name' must be text")
+    return name
+
+
+def set_clip_name(song, params):
+    """Rename one arrangement clip. Transformative.
+
+    ``track`` is the usual track ref, ``clip`` an index from list_clips,
+    ``"#3"`` or a unique name, and ``name`` the new name (may be empty). Uses
+    ``Track.arrangement_clips`` (Live 11+) and ``Clip.name`` (Cycling '74
+    LOM docs).
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    name = _check_clip_name(params)
+    clip_index, clip = resolve_clip(track, kind, _required(params, "clip"))
+    before = _str(clip.name)
+    clip.name = name
+    return {
+        "track": _track_ref_payload(kind, index, track),
+        "clip": {"index": clip_index, "before": before, "after": _str(clip.name)},
+    }
+
+
+def _clip_color_payload(index, clip):
+    # "before" restores by color_index, which is lossy for a clip whose color
+    # is not a palette color; the RGB is reported so the user can see it.
+    return {
+        "index": index,
+        "name": _str(clip.name),
+        "color_index": _get(clip, "color_index"),
+        "color": _hex_color(_get(clip, "color")),
     }
 
 
@@ -1081,6 +1233,10 @@ def prepare_batch(song, params):
             elif operation["method"] == "ableton.set_clip_gain":
                 if "gain_db" in operation_params:
                     _gain_db_target(operation_params["gain_db"])
+            elif operation["method"] == "ableton.set_clip_color":
+                _check_clip_color_params(operation_params)
+            elif operation["method"] == "ableton.set_clip_name":
+                _check_clip_name(operation_params)
         except LiveOpsError as exc:
             raise type(exc)(f"operation {position}: {exc}; nothing was changed", exc.hint) from exc
 
@@ -2914,6 +3070,8 @@ _HANDLERS = {
     "ableton.set_device_sidechain": set_device_sidechain,
     "ableton.list_clips": list_clips,
     "ableton.set_clip_gain": set_clip_gain,
+    "ableton.set_clip_color": set_clip_color,
+    "ableton.set_clip_name": set_clip_name,
     "ableton.batch": batch,
     "ableton.undo": undo,
 }

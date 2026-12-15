@@ -165,7 +165,11 @@ def _implemented(adapter: FakeAbletonAdapter, operation: str) -> bool:
 
     method = getattr(adapter, "apply_batch" if operation == "batch" else operation)
     try:
-        if operation in ("plan_drum_rack_extraction", "execute_drum_rack_extraction"):
+        if operation in (
+            "plan_drum_rack_extraction",
+            "execute_drum_rack_extraction",
+            "reload_remote_script",
+        ):
             method()
         elif operation == "get_selected_rack_macros":
             method(RackRef())

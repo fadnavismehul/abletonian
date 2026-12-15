@@ -7,7 +7,9 @@ from abletonian.adapters.base import (
     AdapterUnavailable,
     Batch,
     ChainPropertiesChange,
+    ClipColorChange,
     ClipGainChange,
+    ClipNameChange,
     ClipQuery,
     DawAdapter,
     DeviceDelete,
@@ -445,6 +447,43 @@ class ClipWireTests(unittest.TestCase):
                 ("ableton.set_clip_gain", {"track": "Bass", "clip": "Intro", "gain_db": -6.0}),
             ],
         )
+
+
+class ClipColorWireTests(unittest.TestCase):
+    def test_set_clip_color(self) -> None:
+        bridge = RecordingBridge()
+        adapter = RemoteScriptAdapter(bridge)
+
+        adapter.set_clip_color(ClipColorChange(track=1, clip=0, color="#FF0000"))
+        adapter.set_clip_color(ClipColorChange(track="Bass", all=True, match_track=True))
+        adapter.set_clip_name(ClipNameChange(track="Bass", clip=0, name="Intro"))
+
+        self.assertEqual(
+            bridge.calls,
+            [
+                ("ableton.set_clip_color", {"track": 1, "clip": 0, "color": "#FF0000"}),
+                (
+                    "ableton.set_clip_color",
+                    {"track": "Bass", "all": True, "match_track": True},
+                ),
+                ("ableton.set_clip_name", {"track": "Bass", "clip": 0, "name": "Intro"}),
+            ],
+        )
+
+
+class ReloadTests(unittest.TestCase):
+    def test_reload_calls_daw_reload_and_clears_cached_health(self) -> None:
+        bridge = RecordingBridge({"daw.health": HEALTH, "daw.reload": {"reloaded": True}})
+        adapter = RemoteScriptAdapter(bridge)
+
+        adapter.health()
+        self.assertIsNotNone(adapter.known_capabilities())
+
+        result = adapter.reload_remote_script()
+
+        self.assertEqual(result, {"reloaded": True})
+        self.assertEqual(bridge.calls[-1], ("daw.reload", {}))
+        self.assertIsNone(adapter.known_capabilities())
 
 
 if __name__ == "__main__":

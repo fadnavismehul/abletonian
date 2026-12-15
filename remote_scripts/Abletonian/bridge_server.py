@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import importlib
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ from . import live_ops
 try:
     from ableton.v2.control_surface import ControlSurface
 except Exception:
+
     class ControlSurface:  # type: ignore[no-redef]
         """Fallback so this module can be imported outside Ableton for linting."""
 
@@ -43,7 +45,7 @@ HOST = "127.0.0.1"
 # (RFC 0004). Must match DEFAULT_BRIDGE_PORT in src/abletonian/config.py.
 PORT = 39877
 PROTOCOL_VERSION = "abletonian.bridge.v2"
-ADAPTER_VERSION = "0.7.2"
+ADAPTER_VERSION = "0.9.0"
 # The per-install key every request must carry (RFC 0004). Same path as
 # DEFAULT_BRIDGE_KEY_PATH in src/abletonian/bridge/client.py.
 KEY_PATH = os.path.join(os.path.expanduser("~"), ".abletonian", "bridge_key")
@@ -80,6 +82,11 @@ LEVEL_STALLED_TICK_LIMIT = 5
 LEVEL_STOP_POLL_SECONDS = 0.1
 # Live Undo presses per track the Drum Rack workflow creates (Live 12.4.16).
 UNDO_STEPS_PER_CREATED_TRACK = 2
+RELOAD_METHOD = "daw.reload"
+BRIDGE_CHANGED_HINT = (
+    "bridge_server.py changed on disk too. Its changes need the Abletonian Control "
+    "Surface slot in Live switched to None and back; live_ops.py changes do not."
+)
 UNFILTERED_SCAFFOLD_WARNING = (
     "Scaffold tracks are full duplicates; MIDI clips have not been filtered yet."
 )
@@ -96,6 +103,7 @@ class AbletonianBridgeControlSurface(ControlSurface):
         except OSError as exc:
             # Fail closed: without a key every request is refused.
             self._log(f"could not create the bridge key at {KEY_PATH}: {exc}")
+        self._live_ops_stamp = _file_stamp(getattr(live_ops, "__file__", None))
         self._server = _BridgeServer(self)
         self._server.start()
         self._log(f"Abletonian bridge started on {HOST}:{PORT}")
@@ -108,6 +116,8 @@ class AbletonianBridgeControlSurface(ControlSurface):
     def handle_request(self, method, params):
         if method == "daw.health":
             return self._health(params)
+        if method == RELOAD_METHOD:
+            return self.reload_live_ops()
         if method == "ableton.get_selected_context":
             return self._selected_context()
         if method == "workflow.plan_drum_rack_extraction":
@@ -131,6 +141,47 @@ class AbletonianBridgeControlSurface(ControlSurface):
             "(python -m scripts.install_remote_script), then switch the Abletonian "
             "Control Surface slot to None and back. daw.health lists what it supports.",
         )
+
+    def live_ops_changed(self):
+        """True when live_ops.py on disk is newer than the code Live is running.
+
+        Only stats a file, so the socket thread may call it.
+        """
+
+        # A surface built without __init__ (tests) has no stamp: never reload.
+        known = getattr(self, "_live_ops_stamp", None)
+        stamp = _file_stamp(getattr(live_ops, "__file__", None))
+        return None not in (known, stamp) and stamp != known
+
+    def reload_live_ops(self):
+        """Reload live_ops.py in place. Run on Live's main thread.
+
+        bridge_server holds live_ops as a module object, so reloading it
+        swaps every handler without restarting the bridge or its socket.
+        A file that fails to load leaves the stamp unchanged, so the next
+        request tries again and reports the same error until it is fixed.
+        """
+
+        path = getattr(live_ops, "__file__", None)
+        stamp = _file_stamp(path)
+        try:
+            importlib.reload(live_ops)
+        except Exception as exc:
+            raise live_ops.LiveOpsError(
+                f"could not reload live_ops.py: {type(exc).__name__}: {exc}",
+                "Fix live_ops.py, then send any request again; it reloads by itself.",
+            ) from exc
+        self._live_ops_stamp = stamp
+        self._log(f"Abletonian reloaded live_ops from {path}")
+        result = {
+            "reloaded": True,
+            "live_ops_path": path,
+            "methods": sorted(getattr(live_ops, "_HANDLERS", {})),
+            "bridge_server_changed": _file_stamp(__file__) != _BRIDGE_SERVER_STAMP,
+        }
+        if result["bridge_server_changed"]:
+            result["hint"] = BRIDGE_CHANGED_HINT
+        return result
 
     def _health(self, params):
         target_daw = params.get("target_daw", "ableton")
@@ -173,12 +224,15 @@ class AbletonianBridgeControlSurface(ControlSurface):
                 "set_device_sidechain",
                 "list_clips",
                 "set_clip_gain",
+                "set_clip_color",
+                "set_clip_name",
                 "batch",
                 "undo",
                 "undo_count",
                 "batch_per_operation_undo",
                 "single_call_undo_steps",
                 "read_levels",
+                "reload_remote_script",
             ],
             "unsupported_capabilities": [
                 "group_tracks",
@@ -205,9 +259,7 @@ class AbletonianBridgeControlSurface(ControlSurface):
         track = _live_object(self, "song").view.selected_track
         device = _selected_drum_rack(track)
         pitch_counts = Counter(
-            note["pitch"]
-            for clip in _session_midi_clips(track)
-            for note in _clip_notes(clip)
+            note["pitch"] for clip in _session_midi_clips(track) for note in _clip_notes(clip)
         )
         outputs = []
         skipped_pad_names = []
@@ -332,9 +384,7 @@ class AbletonianBridgeControlSurface(ControlSurface):
         song = _live_object(self, "song")
         scaffold = self._scaffold_drum_rack_extraction(params)
         warnings = [
-            warning
-            for warning in scaffold["warnings"]
-            if warning != UNFILTERED_SCAFFOLD_WARNING
+            warning for warning in scaffold["warnings"] if warning != UNFILTERED_SCAFFOLD_WARNING
         ]
         created_tracks = []
 
@@ -423,6 +473,20 @@ class _BridgeServer:
                     client.sendall(_dispatch_frame(self._surface, frame))
                 except Exception:
                     self._surface._log(traceback.format_exc())
+
+
+def _file_stamp(path):
+    if not path:
+        return None
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+# When this module was loaded; reload_live_ops compares against it to say
+# whether bridge_server.py itself changed since.
+_BRIDGE_SERVER_STAMP = _file_stamp(__file__)
 
 
 def _listen_socket():
@@ -615,6 +679,11 @@ def _error_code_and_hint(exc, request_id):
 
 
 def _call_surface(surface, method, params):
+    # Pick up an edited live_ops.py before running the request, so new or
+    # fixed commands work without switching the Control Surface slot.
+    changed = getattr(surface, "live_ops_changed", None)
+    if method != RELOAD_METHOD and callable(changed) and changed():
+        _call_on_main_thread(surface, surface.reload_live_ops)
     if method == LEVEL_READ_METHOD and callable(getattr(surface, "schedule_message", None)):
         return _run_level_read(surface, params)
     if _is_per_operation_batch(method, params) and callable(

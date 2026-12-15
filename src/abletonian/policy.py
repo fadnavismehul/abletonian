@@ -143,6 +143,8 @@ _OPERATIONS = (
         "set_device_sidechain", SafetyClass.TRANSFORMATIVE, "set_device_sidechain", repeatable=True
     ),
     Operation("set_clip_gain", SafetyClass.TRANSFORMATIVE, "set_clip_gain", repeatable=True),
+    Operation("set_clip_color", SafetyClass.TRANSFORMATIVE, "set_clip_color", repeatable=True),
+    Operation("set_clip_name", SafetyClass.TRANSFORMATIVE, "set_clip_name", repeatable=True),
     Operation("insert_device", SafetyClass.ADDITIVE, "insert_device"),
     Operation("create_return_track", SafetyClass.ADDITIVE, "create_return_track"),
     Operation("create_track", SafetyClass.ADDITIVE, "create_track"),
@@ -162,6 +164,12 @@ _OPERATIONS = (
         SafetyClass.ADDITIVE,
         "execute_drum_rack_extraction",
         refuse_without_confirm=_drum_rack_confirm,
+    ),
+    Operation(
+        "reload_remote_script",
+        SafetyClass.ADDITIVE,
+        "reload_remote_script",
+        repeatable=True,
     ),
 )
 

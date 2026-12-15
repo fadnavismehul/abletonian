@@ -1,10 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 from _bridge_key import TEST_KEY, StaticKey
 
 from abletonian.bridge.protocol import PROTOCOL_VERSION
+from remote_scripts.Abletonian import bridge_server, live_ops
 from remote_scripts.Abletonian.bridge_server import (
     AbletonianBridgeControlSurface,
     _decode_frame,
@@ -114,9 +116,7 @@ class RemoteScriptBridgeTests(unittest.TestCase):
 
             def get_notes_extended(self, *_args):
                 return {
-                    "notes": (
-                        {"pitch": 36, "start_time": 0.0, "duration": 0.25, "velocity": 100},
-                    )
+                    "notes": ({"pitch": 36, "start_time": 0.0, "duration": 0.25, "velocity": 100},)
                 }
 
         chain = SimpleNamespace(
@@ -156,10 +156,7 @@ class RemoteScriptBridgeTests(unittest.TestCase):
                 self.length = 1.0
                 self.is_midi_clip = True
                 self._notes = tuple(
-                    notes
-                    or (
-                        {"pitch": 36, "start_time": 0.0, "duration": 0.25, "velocity": 100},
-                    )
+                    notes or ({"pitch": 36, "start_time": 0.0, "duration": 0.25, "velocity": 100},)
                 )
 
             def get_notes_extended(self, *_args):
@@ -404,9 +401,7 @@ class FakeClip:
     ) -> None:
         pitch_stop = from_pitch + pitch_span
         self._notes = tuple(
-            note
-            for note in self._notes
-            if not from_pitch <= int(note["pitch"]) < pitch_stop
+            note for note in self._notes if not from_pitch <= int(note["pitch"]) < pitch_stop
         )
 
     def duplicate(self) -> "FakeClip":
@@ -716,6 +711,97 @@ def drum_rack_song() -> FakeSong:
             live_id="track-drums",
         )
     )
+
+
+class LiveOpsReloadTests(unittest.TestCase):
+    """daw.reload and the automatic reload when live_ops.py changes on disk.
+
+    importlib.reload is patched: reloading the real live_ops here would make
+    new exception classes and break isinstance checks in other test modules.
+    """
+
+    def setUp(self) -> None:
+        self.surface = bridge_surface(FakeSong(FakeTrack("Drums", ())))
+        self.surface._log = lambda message: None
+
+    def test_reload_method_reloads_live_ops_and_lists_methods(self) -> None:
+        with mock.patch.object(bridge_server.importlib, "reload") as reload:
+            result = self.surface.handle_request("daw.reload", {})
+
+        reload.assert_called_once_with(bridge_server.live_ops)
+        self.assertTrue(result["reloaded"])
+        self.assertIn("ableton.set_clip_color", result["methods"])
+        self.assertIn("ableton.set_clip_name", result["methods"])
+        self.assertFalse(result["bridge_server_changed"])
+        self.assertNotIn("hint", result)
+
+    def test_reload_reports_a_changed_bridge_server(self) -> None:
+        with (
+            mock.patch.object(bridge_server.importlib, "reload"),
+            mock.patch.object(bridge_server, "_BRIDGE_SERVER_STAMP", -1),
+        ):
+            result = self.surface.handle_request("daw.reload", {})
+
+        self.assertTrue(result["bridge_server_changed"])
+        self.assertIn("None and back", result["hint"])
+
+    def test_failed_reload_keeps_the_old_stamp_and_says_what_broke(self) -> None:
+        self.surface._live_ops_stamp = -1
+        with mock.patch.object(
+            bridge_server.importlib, "reload", side_effect=SyntaxError("bad line")
+        ):
+            with self.assertRaises(live_ops.LiveOpsError) as caught:
+                self.surface.reload_live_ops()
+
+        self.assertIn("SyntaxError", str(caught.exception))
+        self.assertEqual(self.surface._live_ops_stamp, -1)
+        self.assertTrue(self.surface.live_ops_changed())
+
+    def test_live_ops_changed_compares_the_file_stamp(self) -> None:
+        self.surface._live_ops_stamp = bridge_server._file_stamp(live_ops.__file__)
+        self.assertFalse(self.surface.live_ops_changed())
+        self.surface._live_ops_stamp = -1
+        self.assertTrue(self.surface.live_ops_changed())
+
+    def test_dispatch_reloads_a_changed_live_ops_before_the_request(self) -> None:
+        calls = []
+
+        class Surface:
+            def live_ops_changed(self):
+                return True
+
+            def reload_live_ops(self):
+                calls.append("reload")
+
+            def handle_request(self, method, params):
+                calls.append(method)
+                return {}
+
+        bridge_server._call_surface(Surface(), "ableton.list_tracks", {})
+
+        self.assertEqual(calls, ["reload", "ableton.list_tracks"])
+
+    def test_dispatch_skips_reload_when_unchanged_or_asked_directly(self) -> None:
+        calls = []
+
+        class Surface:
+            def __init__(self, changed):
+                self.changed = changed
+
+            def live_ops_changed(self):
+                return self.changed
+
+            def reload_live_ops(self):
+                calls.append("reload")
+
+            def handle_request(self, method, params):
+                calls.append(method)
+                return {}
+
+        bridge_server._call_surface(Surface(False), "ableton.list_tracks", {})
+        bridge_server._call_surface(Surface(True), "daw.reload", {})
+
+        self.assertEqual(calls, ["ableton.list_tracks", "daw.reload"])
 
 
 if __name__ == "__main__":

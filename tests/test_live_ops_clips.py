@@ -33,6 +33,8 @@ class Clip:
         self.is_audio_clip = audio
         self.muted = muted
         self.writes = 0
+        self.color_index = 4
+        self.color = 0x445566
         if audio:
             self._gain = gain
 
@@ -310,6 +312,255 @@ class SetClipGainTests(unittest.TestCase):
         )
         self.assertIsNone(result["failed"])
         self.assertEqual(self.clips[0].gain_display_string, "-12.0 dB")
+
+
+class FailingColorClip(Clip):
+    """Refuses to take a new color, as if Live rejected the write."""
+
+    @property
+    def color_index(self):
+        return self._color_index
+
+    @color_index.setter
+    def color_index(self, value):
+        if value == 99:
+            raise RuntimeError("color refused")
+        self._color_index = value
+
+
+class NoneColorIndexClip(Clip):
+    """Clip whose color_index starts as None and rejects None writes."""
+
+    def __init__(self, *args, color=0x112233, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._color_index = None
+        self.color = color
+
+    @property
+    def color_index(self):
+        return self._color_index
+
+    @color_index.setter
+    def color_index(self, value):
+        if value is None:
+            raise TypeError("color_index cannot be None")
+        self._color_index = value
+
+
+class SetClipNameTests(unittest.TestCase):
+    def setUp(self):
+        self.song = ClipSong()
+        self.clips = self.song.tracks[1].arrangement_clips
+
+    def test_renames_one_clip_in_one_undo_step(self):
+        result = live_ops.handle(
+            self.song, "ableton.set_clip_name", {"track": "Bass", "clip": 0, "name": "Bass"}
+        )
+
+        self.assertEqual(result["clip"], {"index": 0, "before": "Bass Intro", "after": "Bass"})
+        self.assertEqual(self.clips[0].name, "Bass")
+        self.assertEqual(self.song.undo_steps, ["begin", "end"])
+
+    def test_name_must_be_text(self):
+        with self.assertRaises(live_ops.InvalidValue):
+            live_ops.handle(self.song, "ableton.set_clip_name", {"track": 1, "clip": 0, "name": 3})
+
+    def test_runs_inside_a_batch(self):
+        result = live_ops.handle(
+            self.song,
+            "ableton.batch",
+            {
+                "operations": [
+                    {
+                        "method": "ableton.set_clip_name",
+                        "params": {"track": "Bass", "clip": 0, "name": "Intro A"},
+                    },
+                    {
+                        "method": "ableton.set_clip_name",
+                        "params": {"track": "Bass", "clip": 1, "name": ""},
+                    },
+                ]
+            },
+        )
+        self.assertIsNone(result["failed"])
+        self.assertEqual(self.clips[0].name, "Intro A")
+        self.assertEqual(self.clips[1].name, "")
+
+    def test_batch_checks_name_before_anything_runs(self):
+        for bad_params in (
+            {"track": 1, "clip": 1, "name": 3},
+            {"track": 1, "clip": 1},
+        ):
+            with self.subTest(bad_params=bad_params):
+                with self.assertRaisesRegex(InvalidValue, "operation 1.*nothing was changed"):
+                    live_ops.handle(
+                        self.song,
+                        "ableton.batch",
+                        {
+                            "operations": [
+                                {
+                                    "method": "ableton.set_clip_name",
+                                    "params": {"track": 1, "clip": 0, "name": "Changed"},
+                                },
+                                {"method": "ableton.set_clip_name", "params": bad_params},
+                            ]
+                        },
+                    )
+                self.assertEqual(self.clips[0].name, "Bass Intro")
+                self.assertEqual(self.song.undo_steps, [])
+
+
+class SetClipColorTests(unittest.TestCase):
+    def setUp(self):
+        self.song = ClipSong()
+        self.clips = self.song.tracks[1].arrangement_clips
+        self.song.tracks[1].color_index = 9
+
+    def call(self, **params):
+        return live_ops.handle(self.song, "ableton.set_clip_color", params)
+
+    def test_one_clip_by_color_index_reports_before_and_after_in_one_undo_step(self):
+        result = self.call(track="Bass", clip=1, color_index=12)
+
+        self.assertEqual(result["track"], {"kind": "track", "index": 1, "name": "Bass"})
+        (changed,) = result["clips"]
+        self.assertEqual(changed["index"], 1)
+        self.assertEqual(changed["before"]["color_index"], 4)
+        self.assertEqual(changed["after"]["color_index"], 12)
+        self.assertEqual([c.color_index for c in self.clips], [4, 12, 4])
+        self.assertEqual(self.song.undo_steps, ["begin", "end"])
+
+    def test_all_clips_by_hex_color(self):
+        result = self.call(track=1, **{"all": True}, color="#FF0000")
+
+        self.assertEqual([c.color for c in self.clips], [0xFF0000] * 3)
+        self.assertEqual([c["index"] for c in result["clips"]], [0, 1, 2])
+        self.assertEqual(result["clips"][0]["before"]["color"], "#445566")
+        self.assertEqual(result["clips"][0]["after"]["color"], "#FF0000")
+        self.assertEqual(self.song.undo_steps, ["begin", "end"])
+
+    def test_match_track_copies_the_track_color_index(self):
+        self.call(track="Bass", **{"all": True}, match_track=True)
+
+        self.assertEqual([c.color_index for c in self.clips], [9, 9, 9])
+
+    def test_clip_by_name_and_midi_clips_are_colorable(self):
+        self.call(track=1, clip="bass intro", color_index=2)
+        self.call(track=0, **{"all": True}, color_index=3)
+
+        self.assertEqual(self.clips[0].color_index, 2)
+        self.assertEqual(self.song.tracks[0].arrangement_clips[0].color_index, 3)
+
+    def test_choosing_clips_and_color_needs_exactly_one_of_each(self):
+        bad_calls = (
+            {"color_index": 1},
+            {"clip": 0, "all": True, "color_index": 1},
+            {"clip": 0},
+            {"clip": 0, "color_index": 1, "color": "#FF0000"},
+            {"clip": 0, "match_track": True, "color_index": 1},
+            {"clip": 0, "all": "yes", "color_index": 1},
+            {"clip": 0, "color_index": "3"},
+            {"clip": 0, "color_index": True},
+            {"clip": 0, "color": "red"},
+            {"clip": 0, "match_track": False},
+        )
+        for params in bad_calls:
+            with self.subTest(params=params), self.assertRaises(InvalidValue):
+                self.call(track=1, **params)
+        self.assertEqual([c.color_index for c in self.clips], [4, 4, 4])
+
+    def test_missing_clip_and_empty_track(self):
+        with self.assertRaisesRegex(NotFound, "out of range"):
+            self.call(track=1, clip=9, color_index=1)
+        with self.assertRaisesRegex(NotFound, "no arrangement clips"):
+            self.call(track="A", **{"all": True}, color_index=1)
+
+    def test_match_track_refuses_a_track_without_a_color_index(self):
+        del self.song.tracks[1].color_index
+        with self.assertRaises(NotSupported):
+            self.call(track=1, clip=0, match_track=True)
+
+    def test_a_failed_write_puts_the_earlier_clips_back(self):
+        second = FailingColorClip("Stuck", 20.0, 24.0)
+        second.color_index = 4
+        self.song.tracks[1].arrangement_clips = (self.clips[0], second)
+
+        with self.assertRaisesRegex(LiveOpsError, "color refused.*put back"):
+            self.call(track=1, **{"all": True}, color_index=99)
+        self.assertEqual(self.clips[0].color_index, 4)
+
+    def test_three_clips_middle_failure_restores_earlier_clip(self):
+        middle = FailingColorClip("Stuck", 20.0, 24.0)
+        middle.color_index = 4
+        self.song.tracks[1].arrangement_clips = (self.clips[0], middle, self.clips[2])
+
+        with self.assertRaisesRegex(LiveOpsError, "color refused.*put back"):
+            self.call(track=1, **{"all": True}, color_index=99)
+        self.assertEqual(self.clips[0].color_index, 4)
+        self.assertEqual(self.clips[2].color_index, 4)
+
+    def test_three_clips_first_failure_raises_cleanly(self):
+        first = FailingColorClip("Stuck", 0.0, 4.0)
+        first.color_index = 4
+        self.song.tracks[1].arrangement_clips = (first, self.clips[1], self.clips[2])
+
+        with self.assertRaisesRegex(LiveOpsError, "color refused.*Nothing was changed"):
+            self.call(track=1, **{"all": True}, color_index=99)
+        self.assertEqual(self.clips[1].color_index, 4)
+        self.assertEqual(self.clips[2].color_index, 4)
+
+    def test_rollback_skips_none_color_index(self):
+        with_rgb = NoneColorIndexClip("Has RGB", 0.0, 4.0, color=0x112233)
+        without_rgb = NoneColorIndexClip("No RGB", 4.0, 8.0, color=None)
+        failing = FailingColorClip("Stuck", 8.0, 12.0)
+        failing.color_index = 4
+        self.song.tracks[1].arrangement_clips = (with_rgb, without_rgb, failing)
+
+        with self.assertRaisesRegex(LiveOpsError, "color refused.*put back"):
+            self.call(track=1, **{"all": True}, color_index=99)
+        self.assertEqual(with_rgb.color, 0x112233)
+        self.assertIsNone(without_rgb.color)
+
+    def test_batch_checks_clip_color_before_anything_runs(self):
+        for bad_params in (
+            {"track": 1, "clip": 1, "color": "red"},
+            {"track": 1, "color_index": 2},
+            {"track": 1, "clip": 1, "all": True, "color_index": 2},
+            {"track": 1, "clip": True, "color_index": 2},
+        ):
+            with self.subTest(bad_params=bad_params):
+                with self.assertRaisesRegex(InvalidValue, "operation 1.*nothing was changed"):
+                    self.call_batch(
+                        [
+                            {
+                                "method": "ableton.set_clip_color",
+                                "params": {"track": 1, "clip": 0, "color_index": 7},
+                            },
+                            {"method": "ableton.set_clip_color", "params": bad_params},
+                        ]
+                    )
+                self.assertEqual([c.color_index for c in self.clips], [4, 4, 4])
+                self.assertEqual(self.song.undo_steps, [])
+
+    def test_can_be_batched(self):
+        result = self.call_batch(
+            [
+                {
+                    "method": "ableton.set_clip_color",
+                    "params": {"track": 1, "clip": 0, "color_index": 7},
+                },
+                {
+                    "method": "ableton.set_clip_color",
+                    "params": {"track": 1, "clip": 1, "match_track": True},
+                },
+            ]
+        )
+
+        self.assertIsNone(result["failed"])
+        self.assertEqual([c.color_index for c in self.clips], [7, 9, 4])
+
+    def call_batch(self, operations):
+        return live_ops.handle(self.song, "ableton.batch", {"operations": operations})
 
 
 if __name__ == "__main__":

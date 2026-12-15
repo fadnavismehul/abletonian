@@ -13,6 +13,7 @@ validated before the server builds on it.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, Protocol, runtime_checkable
@@ -242,6 +243,64 @@ class ClipGainChange(_Request):
 
 
 @dataclass(frozen=True)
+class ClipColorChange(_Request):
+    """Color one arrangement clip (``clip``) or every clip on a track (``all``).
+
+    The color is exactly one of ``color`` ("#RRGGBB"), ``color_index`` or
+    ``match_track`` (copy the track's own color_index).
+    """
+
+    OPERATION: ClassVar[str] = "set_clip_color"
+
+    track: TrackRef
+    clip: int | str | None = None
+    all: bool | None = None
+    color: str | None = None
+    color_index: int | None = None
+    match_track: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.clip is not None and (
+            isinstance(self.clip, bool) or not isinstance(self.clip, (int, str))
+        ):
+            raise ValueError("clip must be an index or a name")
+        if (self.clip is not None) == bool(self.all):
+            raise ValueError("send exactly one of clip or all=true")
+        if self.all is not None and not isinstance(self.all, bool):
+            raise ValueError("all must be true or false")
+        if self.match_track is not None and not isinstance(self.match_track, bool):
+            raise ValueError("match_track must be true or false")
+        if self.color_index is not None and (
+            isinstance(self.color_index, bool) or not isinstance(self.color_index, int)
+        ):
+            raise ValueError("color_index must be a whole number")
+        if self.color is not None and (
+            not isinstance(self.color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", self.color)
+        ):
+            raise ValueError("color must be '#RRGGBB'")
+        chosen = [self.color, self.color_index, True if self.match_track else None]
+        if sum(value is not None for value in chosen) != 1:
+            raise ValueError("send exactly one of color, color_index or match_track=true")
+
+
+@dataclass(frozen=True)
+class ClipNameChange(_Request):
+    """Rename one arrangement clip (``clip`` is an index, ``"#N"``, or unique name)."""
+
+    OPERATION: ClassVar[str] = "set_clip_name"
+
+    track: TrackRef
+    clip: int | str
+    name: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.clip, bool) or not isinstance(self.clip, (int, str)):
+            raise ValueError("clip must be an index or a name")
+        if not isinstance(self.name, str):
+            raise ValueError("name must be text")
+
+
+@dataclass(frozen=True)
 class TrackPropertiesChange(_Request):
     OPERATION: ClassVar[str] = "set_track_properties"
 
@@ -346,6 +405,8 @@ Change = (
     | DeviceDelete
     | SidechainChange
     | ClipGainChange
+    | ClipColorChange
+    | ClipNameChange
 )
 
 CHANGE_TYPES: tuple[type[_Request], ...] = (
@@ -361,6 +422,8 @@ CHANGE_TYPES: tuple[type[_Request], ...] = (
     DeviceDelete,
     SidechainChange,
     ClipGainChange,
+    ClipColorChange,
+    ClipNameChange,
 )
 
 
@@ -461,6 +524,10 @@ class DawAdapter(Protocol):
 
     def health(self) -> AdapterHealth: ...
 
+    def reload_remote_script(self) -> dict[str, Any]:
+        """Reload the adapter's DAW-side code; the Set is not changed."""
+        ...
+
     def capabilities(self) -> frozenset[str]: ...
 
     # Read-only: must not change the Set.
@@ -503,6 +570,10 @@ class DawAdapter(Protocol):
     def set_device_sidechain(self, change: SidechainChange) -> dict[str, Any]: ...
 
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]: ...
+
+    def set_clip_color(self, change: ClipColorChange) -> dict[str, Any]: ...
+
+    def set_clip_name(self, change: ClipNameChange) -> dict[str, Any]: ...
 
     def apply_batch(self, batch: Batch) -> dict[str, Any]: ...
 

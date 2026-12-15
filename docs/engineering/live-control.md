@@ -46,6 +46,8 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `set_device_parameter` | `ableton.set_device_parameter` | Set by display text (`"-3 dB"`, `"2.5 kHz"`, `"1.00"`), option or step name (`"Off"`, `"Auto"`, `"1/8"`), or raw value (`{"raw": 0.5}`). A bare number is raw unless that is ambiguous; see "How a value is read" below. The result says how the value was read (`read_as`) and may carry a `note`. |
 | `set_track_output_routing` | `ableton.set_track_output_routing` | Set Audio To / MIDI To by display name, such as `Main` or a group name. |
 | `set_device_sidechain` | `ableton.set_device_sidechain` | Point a Compressor's sidechain input at a source by display name (`from_track`, such as `"2-32 Pad Kit Jazz"` or just `"32 Pad Kit Jazz"` when unique) and an optional `channel` (`"Post FX"`). Transformative, one undo step, batchable. Only the routing: "S/C On" is set with `set_device_parameter`. Checked in Live 12.4.16 on 2026-11-08 (issue #49); there only Compressor exposes a sidechain, not Glue Compressor or Gate. |
+| `set_clip_color` | `ableton.set_clip_color` | Color one arrangement clip (`clip`) or every clip on a track (`all: true`) with `color` (`"#RRGGBB"`), `color_index` or `match_track: true`. Transformative, one undo step, batchable. Not validated in Live. |
+| `set_clip_name` | `ableton.set_clip_name` | Rename one arrangement clip (`Clip.name`, `Track.arrangement_clips`, Live 11+). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name; `name` may be empty. Transformative, one undo step, batchable. Not validated in Live. |
 | `set_clip_gain` | `ableton.set_clip_gain` | Set an arrangement audio clip's Gain in dB (`-3`, `"-3 dB"`, `"-inf dB"`). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name. Transformative, one undo step, batchable. See [Clips](#clips). Checked in Live 12.4.16 on 2026-11-08 (issue #50). |
 | `set_track_properties` | `ableton.set_track_properties` | Rename and recolour (`"#RRGGBB"` or a palette index). Live shows a return's letter in front of its name, so a leading `A-` is dropped when renaming return A. |
 | `set_device_properties` | `ableton.set_device_properties` | Rename a device (`Device.name`), at the top of a track or inside racks by its path. Transformative. Returns the name and printed path before and after; renaming can change the device's own path and a same-named sibling's (issue #46). |
@@ -57,6 +59,7 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `delete_device` | `ableton.delete_device` | Delete a device (`Track.delete_device`). Destructive: without `confirm=true` it only returns the device and its current settings. The tool accepts only a real boolean, so `"true"` or `1` is refused. In `apply_batch`, every delete needs `"confirm": true` or the whole batch is refused before anything runs, and delete targets refer to the set as it was before the batch, so deleting index 0 does not shift a later index 1. |
 | `apply_batch` | `ableton.batch` | Run many changes as one Live undo step (two when it mixes parameter changes with other changes), or one step per operation with `atomic=false`. Stops at the first failure. |
 | `undo_last_change` | `ableton.undo` | Live Undo, `count` times (default 1, at most 20; more than 1 needs `confirm=true`). |
+| `reload_remote_script` | `daw.reload` | Reload `live_ops.py` in place inside Live without switching the Control Surface slot to `None` and back, and list the loaded `ableton.*` methods (plus `bridge_server_changed` when `bridge_server.py` also changed on disk). The Set is not changed. Checked in Live 12.4.17 on 2026-12-15. |
 
 Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`) derived from its safety class, so a client can tell reads
@@ -436,10 +439,13 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
 2. In Live, open Settings > Link, Tempo & MIDI and pick `Abletonian` in a
    free Control Surface slot. Leave Input and Output as `None`.
 
-3. After reinstalling a newer script, switch that slot to `None` and back to
-   `Abletonian`. The entrypoint reloads its modules, so Live picks up the new
-   code without a restart. The very first upgrade from 0.1.0 needs a Live
-   restart, because 0.1.0 did not have the reload.
+3. After reinstalling a newer script, changes to `live_ops.py` reload
+   automatically on the next request (or on demand with `reload_remote_script`)
+   without switching the Control Surface slot. Changes to `bridge_server.py`
+   or `__init__.py` still need switching that slot to `None` and back to
+   `Abletonian`, which reloads all modules without restarting Live. The very
+   first upgrade from 0.1.0 needs a Live restart, because 0.1.0 did not have
+   the reload.
 
 4. Register the MCP server with Claude Code. For every project, run this
    from the abletonian checkout:
@@ -479,6 +485,13 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
   macros. The page has no running scripts and loads nothing from the network.
 
 ## Validation log
+
+### 2026-12-15 (`feat/clip-color-and-reload`), Live 12.4.17, macOS
+
+Remote Script 0.9.0 installed from `feat/clip-color-and-reload` via `scripts.install_remote_script`. Set: `testing/First Light Project/First Light.als`, untouched and not saved.
+
+- `daw.reload`: returned `reloaded: true`, listed all 21 `ableton.*` handlers (including `ableton.set_clip_color` and `ableton.set_clip_name`), and accurately reported `bridge_server_changed: true` with the None-and-back hint because `bridge_server.py` changed on disk.
+- `ableton.set_clip_color` and `ableton.set_clip_name`: `First Light.als` has 0 arrangement clips (`list_clips` returned `[]` on all 4 tracks), so only the `not_found` error paths ran against Live; arrangement-clip mutation paths remain unit-tested only.
 
 ### 2026-11-08 (PR #61), Live 12.4.16 Suite, macOS 27.2
 

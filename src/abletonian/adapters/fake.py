@@ -12,7 +12,9 @@ from abletonian.adapters.base import (
     AdapterRefused,
     Batch,
     ChainPropertiesChange,
+    ClipColorChange,
     ClipGainChange,
+    ClipNameChange,
     ClipQuery,
     DeviceDelete,
     DeviceInsert,
@@ -178,9 +180,7 @@ class FakeAbletonState:
                         return device
                     break
             else:
-                raise FakeAdapterError(
-                    f"selected device '{self.selected_device_id}' was not found"
-                )
+                raise FakeAdapterError(f"selected device '{self.selected_device_id}' was not found")
         if not drum_racks:
             raise FakeAdapterError(f"selected track '{track.name}' has no Drum Rack device")
         return drum_racks[0]
@@ -240,6 +240,9 @@ class FakeAbletonAdapter:
 
     def capabilities(self) -> frozenset[str]:
         return frozenset(FAKE_ADAPTER_CAPABILITIES)
+
+    def reload_remote_script(self) -> dict[str, Any]:
+        raise UnsupportedOperation("reload_remote_script")
 
     def known_capabilities(self) -> frozenset[str]:
         return self.capabilities()
@@ -309,6 +312,12 @@ class FakeAbletonAdapter:
     def set_clip_gain(self, change: ClipGainChange) -> dict[str, Any]:
         raise UnsupportedOperation(ClipGainChange.OPERATION)
 
+    def set_clip_color(self, change: ClipColorChange) -> dict[str, Any]:
+        raise UnsupportedOperation(ClipColorChange.OPERATION)
+
+    def set_clip_name(self, change: ClipNameChange) -> dict[str, Any]:
+        raise UnsupportedOperation(ClipNameChange.OPERATION)
+
     def apply_batch(self, batch: Batch) -> dict[str, Any]:
         raise UnsupportedOperation(Batch.OPERATION)
 
@@ -364,8 +373,12 @@ class FakeAbletonAdapter:
             chain_names = list(device.chain_names)
             device_type = "rack"
         return {
-            "track": {"kind": "track", "index": track_index, "name": track.name,
-                      "color": track.color},
+            "track": {
+                "kind": "track",
+                "index": track_index,
+                "name": track.name,
+                "color": track.color,
+            },
             "device": {
                 "index": device_index,
                 "name": device.name,
@@ -382,9 +395,7 @@ class FakeAbletonAdapter:
     def _plan_drum_rack_extraction(self) -> dict[str, Any]:
         track = self.state.selected_track()
         device = self.state.selected_drum_rack()
-        pitch_counts = Counter(
-            note.pitch for clip in track.clips for note in clip.notes
-        )
+        pitch_counts = Counter(note.pitch for clip in track.clips for note in clip.notes)
         outputs: list[dict[str, Any]] = []
         skipped_pad_names: list[str] = []
 
@@ -442,15 +453,12 @@ class FakeAbletonAdapter:
         """
 
         if params.get("confirm") is not True:
-            raise FakeAdapterError(
-                "workflow.execute_drum_rack_extraction requires confirmation"
-            )
+            raise FakeAdapterError("workflow.execute_drum_rack_extraction requires confirmation")
 
         source_track = self.state.selected_track()
         plan = self._plan_drum_rack_extraction()
         created_tracks = [
-            _create_extracted_track(source_track, output)
-            for output in plan["output_tracks"]
+            _create_extracted_track(source_track, output) for output in plan["output_tracks"]
         ]
         # Live duplicates each new track after the previous one, so they sit
         # right after the source track, in plan order.
@@ -562,9 +570,7 @@ def _created_track_payload(
     }
 
 
-def _clip_payload(
-    clip: FakeClip, source_clips: dict[str, FakeClip], pitch: int
-) -> dict[str, Any]:
+def _clip_payload(clip: FakeClip, source_clips: dict[str, FakeClip], pitch: int) -> dict[str, Any]:
     source_id = clip.id.rsplit("__", 1)[0]
     source = source_clips.get(source_id)
     before = len(source.notes) if source is not None else len(clip.notes)
