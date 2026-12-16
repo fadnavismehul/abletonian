@@ -204,7 +204,10 @@ _OPERATIONS = (
     Operation("set_clip_color", SafetyClass.TRANSFORMATIVE, "set_clip_color", repeatable=True),
     Operation("set_clip_name", SafetyClass.TRANSFORMATIVE, "set_clip_name", repeatable=True),
     # Loading can replace a track's instrument; the Remote Script asks for
-    # confirm=true in that case (it alone knows what is on the track).
+    # confirm=true in that case (it alone knows what is on the track). With
+    # drum_pad it asks for confirm=true only when the pad already has chains;
+    # an empty pad loads without it. The Remote Script alone can see the pad,
+    # so the confirm rule stays there, as for the track-level rule.
     Operation("load_browser_item", SafetyClass.TRANSFORMATIVE, "load_browser_item"),
     Operation("insert_device", SafetyClass.ADDITIVE, "insert_device"),
     Operation("create_return_track", SafetyClass.ADDITIVE, "create_return_track"),

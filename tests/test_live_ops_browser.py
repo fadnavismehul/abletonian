@@ -541,5 +541,344 @@ class LoadTests(BrowserTestCase):
         self.assertNotIn("cannot be inserted yet", raised.exception.hint)
 
 
+
+class DrumRackKit:
+    """A Drum Rack LOM shape: ``drum_pads`` with ``note``/``name``/``chains``, and a view."""
+
+    def __init__(self, name="Kit", pads=((36, "Kick", 0), (37, "Snare", 1), (38, "Hat", 0))):
+        self.name = name
+        self.class_name = "DrumGroupDevice"
+        self.can_have_chains = True
+        self.drum_pads = tuple(
+            SimpleNamespace(
+                note=note,
+                name=pad_name,
+                chains=[SimpleNamespace(name=f"{pad_name} chain {i}") for i in range(chains)],
+            )
+            for note, pad_name, chains in pads
+        )
+        self.pad_writes = []
+
+        outer = self
+
+        class RackView:
+            def __init__(self):
+                self._pad = None
+
+            @property
+            def selected_drum_pad(self):
+                return self._pad
+
+            @selected_drum_pad.setter
+            def selected_drum_pad(self, pad):
+                outer.pad_writes.append(pad.note)
+                if not outer.ignore_pad_writes:
+                    self._pad = pad
+
+        self.ignore_pad_writes = False
+        self.view = RackView()
+
+    def pad(self, note):
+        return next(p for p in self.drum_pads if p.note == note)
+
+
+class TrackView:
+    def __init__(self, selected=None):
+        self.selected_device = selected
+        self.writes = []
+
+    def __setattr__(self, key, value):
+        if key == "selected_device" and hasattr(self, "writes"):
+            self.writes.append(value.name)
+        object.__setattr__(self, key, value)
+
+
+class StuckTrackView:
+    """A track view that ignores writes to selected_device."""
+
+    def __init__(self, selected):
+        self.selected_device = selected
+
+    def __setattr__(self, key, value):
+        if key != "selected_device" or not hasattr(self, "selected_device"):
+            object.__setattr__(self, key, value)
+
+
+class UnreadableTrackView:
+    @property
+    def selected_device(self):
+        raise RuntimeError("cannot read")
+
+    @selected_device.setter
+    def selected_device(self, device):
+        pass
+
+
+class DrumPadLoadTests(BrowserTestCase):
+    def setUp(self):
+        super().setUp()
+        self.rack = DrumRackKit()
+        self.other = SimpleNamespace(name="Utility", class_name="StereoGain")
+        self.track = self.kit.song.tracks[0]
+        self.track.devices = [self.other, self.rack]
+        self.track.view = TrackView(self.other)
+        self.loaded_pads = []
+
+        def load_item(item):
+            pad = self.rack.view.selected_drum_pad
+            self.loaded_pads.append((item.name, pad.note if pad else None))
+            if pad is not None:
+                pad.chains.append(SimpleNamespace(name=item.name))
+
+        self.kit.browser.load_item = load_item
+
+    def load_pad(self, pad="C1", **params):
+        params.setdefault("track", "Kick")
+        params.setdefault("item", "drums/808 Core Kit")
+        return self.load(drum_pad=pad, **params)
+
+    def test_loads_onto_an_empty_pad_without_confirm(self):
+        result = self.load_pad(pad=38)
+
+        self.assertEqual(self.loaded_pads, [("808 Core Kit", 38)])
+        self.assertEqual(
+            result["drum_pad"],
+            {
+                "device": "Kit",
+                "note": 38,
+                "pitch_name": "D1",
+                "name": "Hat",
+                "chains_before": 0,
+                "chains_after": 1,
+            },
+        )
+        self.assertNotIn("warning", result)
+        self.assertEqual(self.kit.song.undo_steps, ["begin", "end"])
+
+    def test_pad_by_note_name(self):
+        self.rack.drum_pads[0].note = 24  # C0 in Live naming
+        result = self.load_pad(pad="C0")
+        self.assertEqual(result["drum_pad"]["note"], 24)
+        self.assertEqual(self.loaded_pads[0][1], 24)
+
+    def test_track_guard_does_not_apply_to_a_sample_or_device_root(self):
+        self.kit.browser.samples = folder("Samples", Item("Snare Hit"))
+        # the track has devices, but the sample goes onto a pad
+        self.load_pad(pad=38, item="samples/Snare Hit")
+        self.assertEqual(self.loaded_pads, [("Snare Hit", 38)])
+        self.load_pad(pad=36, item="drums/808 Core Kit")
+        self.assertEqual(len(self.loaded_pads), 2)
+
+    def test_clip_guard_still_applies_to_other_roots_with_a_pad(self):
+        self.kit.browser.clips = folder("Clips", Item("Loop Clip"))
+        self.kit.browser.packs = folder("Packs", Item("Pack Item"))
+        for path in (
+            "user_folders/Sample Packs/Kick Loop",
+            "user_library/Presets/My Lead",
+            "clips/Loop Clip",
+            "packs/Pack Item",
+        ):
+            with self.subTest(path=path), self.assertRaises(NeedsConfirmation):
+                self.load_pad(pad=38, item=path)
+        self.assertEqual(self.loaded_pads, [])
+        self.load_pad(pad=38, item="user_folders/Sample Packs/Kick Loop", confirm=True)
+        self.assertEqual(self.loaded_pads, [("Kick Loop", 38)])
+
+    def test_unreadable_chains_are_treated_as_occupied(self):
+        class Broken:
+            note = 38
+            name = "Hat"
+
+            @property
+            def chains(self):
+                raise RuntimeError("no chains")
+
+        self.rack.drum_pads = (*self.rack.drum_pads[:2], Broken())
+        with self.assertRaises(NeedsConfirmation) as raised:
+            self.load_pad(pad=38)
+        self.assertIn("treated as occupied", str(raised.exception))
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.rack.pad_writes, [])
+
+    def test_missing_chains_attribute_is_treated_as_occupied(self):
+        self.rack.drum_pads = (SimpleNamespace(note=38, name="Hat"),)
+        with self.assertRaises(NeedsConfirmation):
+            self.load_pad(pad=38)
+
+    def test_unreadable_chains_with_confirm_load_and_warn(self):
+        class Broken:
+            note = 38
+            name = "Hat"
+
+            @property
+            def chains(self):
+                raise RuntimeError("no chains")
+
+        self.rack.drum_pads = (Broken(),)
+        self.kit.browser.load_item = lambda item: self.loaded_pads.append(item.name)
+        result = self.load_pad(pad=38, confirm=True)
+        self.assertEqual(self.loaded_pads, ["808 Core Kit"])
+        self.assertIsNone(result["drum_pad"]["chains_before"])
+        self.assertIn("would not report", result["warning"])
+
+    def test_rack_not_selected_stops_before_loading_and_restores(self):
+        self.track.view = StuckTrackView(self.other)
+        with self.assertRaisesRegex(LiveOpsError, "did not make Drum Rack 'Kit' the selected"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.rack.pad_writes, [])
+        self.assertEqual(self.kit.song.view.selected_track.name, "Vox")
+
+    def test_unreadable_selected_device_stops_before_loading(self):
+        self.track.view = UnreadableTrackView()
+        with self.assertRaisesRegex(LiveOpsError, "would not say which device"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+
+    def test_selection_is_not_rewritten_when_unchanged(self):
+        self.track.view = TrackView(self.rack)
+        self.rack.view._pad = self.rack.pad(38)
+        result = self.load_pad(pad=38)
+        self.assertNotIn("warning_selection", result)
+        self.assertEqual(self.rack.pad_writes, [38])
+
+    def test_occupied_pad_is_refused_then_confirmed(self):
+        with self.assertRaises(NeedsConfirmation) as raised:
+            self.load_pad(pad=37)
+
+        message = str(raised.exception)
+        self.assertIn("pad 37", message)
+        self.assertIn("C#1", message)
+        self.assertIn("'Snare'", message)
+        self.assertIn("Snare chain 0", message)
+        self.assertIn("Nothing was changed", message)
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.kit.song.view.writes, [])
+        self.assertEqual(self.rack.pad_writes, [])
+
+        result = self.load_pad(pad=37, confirm=True)
+        self.assertEqual(self.loaded_pads, [("808 Core Kit", 37)])
+        self.assertEqual(result["drum_pad"]["chains_before"], 1)
+        self.assertEqual(result["drum_pad"]["chains_after"], 2)
+
+    def test_unchanged_chain_count_gives_a_warning(self):
+        self.kit.browser.load_item = lambda item: None
+        result = self.load_pad(pad=38)
+        self.assertIn("chain count did not change", result["warning"])
+
+    def test_selection_is_restored_on_success(self):
+        self.rack.view._pad = self.rack.pad(36)
+        view = self.kit.song.view
+        original = view.selected_track
+
+        result = self.load_pad(pad=38)
+
+        self.assertNotIn("warning_selection", result)
+        self.assertIs(view.selected_track, original)
+        self.assertIs(self.rack.view.selected_drum_pad, self.rack.pad(36))
+        self.assertIs(self.track.view.selected_device, self.other)
+        self.assertEqual(self.track.view.writes, ["Kit", "Utility"])
+        self.assertEqual(self.rack.pad_writes, [38, 36])
+
+    def test_device_selection_is_restored_when_the_rack_was_selected_before(self):
+        # Live 12.4.17 (2026-12-16): after a pad load Live selects the new chain's
+        # device, so a rack that was selected before must be selected again.
+        self.track.view = TrackView(self.rack)
+        chain_device = SimpleNamespace(name="Simpler", class_name="OriginalSimpler")
+        original_load = self.kit.browser.load_item
+
+        def load_item(item):
+            original_load(item)
+            self.track.view.selected_device = chain_device
+
+        self.kit.browser.load_item = load_item
+
+        result = self.load_pad(pad=38)
+
+        self.assertNotIn("warning_selection", result)
+        self.assertIs(self.track.view.selected_device, self.rack)
+
+    def test_selection_is_restored_when_the_load_fails(self):
+        self.rack.view._pad = self.rack.pad(36)
+        view = self.kit.song.view
+        original = view.selected_track
+
+        def refuse(item):
+            raise RuntimeError("Live refused to load")
+
+        self.kit.browser.load_item = refuse
+
+        with self.assertRaisesRegex(LiveOpsError, "could not load .* Live refused to load"):
+            self.load_pad(pad=38)
+
+        self.assertIs(view.selected_track, original)
+        self.assertIs(self.rack.view.selected_drum_pad, self.rack.pad(36))
+        self.assertIs(self.track.view.selected_device, self.other)
+
+    def test_a_pad_that_did_not_get_selected_stops_before_loading(self):
+        self.rack.ignore_pad_writes = True
+        with self.assertRaisesRegex(LiveOpsError, "did not select pad 38"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.kit.song.view.selected_track.name, "Vox")
+
+    def test_a_failed_restore_is_reported(self):
+        view = self.kit.song.view
+        view.fail_on = view.selected_track
+        result = self.load_pad(pad=38)
+        self.assertIn("earlier track selection", result["warning_selection"])
+
+    def test_no_drum_rack_is_an_error(self):
+        self.track.devices = [self.other]
+        with self.assertRaisesRegex(NotFound, "has no Drum Rack"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.kit.song.view.writes, [])
+
+    def test_several_drum_racks_list_the_choices_and_device_picks_one(self):
+        second = DrumRackKit("Layered Kit", pads=((38, "Clap", 0),))
+        self.track.devices = [self.other, self.rack, second]
+        with self.assertRaisesRegex(InvalidValue, "several Drum Racks .*1: Kit, 2: Layered Kit"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+
+        def load_item(item):
+            pad = second.view.selected_drum_pad
+            self.loaded_pads.append((item.name, pad.name))
+
+        self.kit.browser.load_item = load_item
+        result = self.load_pad(pad=38, device="Layered Kit")
+        self.assertEqual(self.loaded_pads, [("808 Core Kit", "Clap")])
+        self.assertEqual(result["drum_pad"]["device"], "Layered Kit")
+        self.load_pad(pad=38, device=2)
+        self.assertEqual(len(self.loaded_pads), 2)
+
+    def test_device_must_be_a_drum_rack(self):
+        with self.assertRaisesRegex(InvalidValue, "not a Drum Rack"):
+            self.load_pad(pad=38, device="Utility")
+        with self.assertRaises(NotFound):
+            self.load_pad(pad=38, device="Nope")
+        self.assertEqual(self.loaded_pads, [])
+
+    def test_device_without_drum_pad_is_refused(self):
+        with self.assertRaisesRegex(InvalidValue, "only used together with drum_pad"):
+            self.load(track="Kick", item="drums/808 Core Kit", device="Kit")
+
+    def test_bad_notes_are_refused(self):
+        for bad in (True, "H9", "", 128, -1, 2.5, [36]):
+            with self.subTest(bad=bad), self.assertRaises(InvalidValue):
+                self.load_pad(pad=bad)
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.kit.song.view.writes, [])
+
+    def test_pad_not_found_names_the_range(self):
+        with self.assertRaisesRegex(NotFound, "no pad for note 60 .*3 pads from note 36 to 38"):
+            self.load_pad(pad=60)
+
+    def test_without_drum_pad_the_old_guards_still_apply(self):
+        with self.assertRaises(NeedsConfirmation):
+            self.load(track="Kick", item="sounds/Pads/Warm Pad")
+        self.assertEqual(self.loaded_pads, [])
+
+
 if __name__ == "__main__":
     unittest.main()

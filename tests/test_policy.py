@@ -18,7 +18,13 @@ from abletonian.adapters.base import (
 from abletonian.adapters.remote_script import RemoteScriptAdapter
 from abletonian.bridge.client import BridgeRefusedError
 from abletonian.config import AbletonianConfig
-from abletonian.policy import OPERATIONS, PolicyRefused, SafetyClass, SafetyPolicy
+from abletonian.policy import (
+    OPERATIONS,
+    PolicyRefused,
+    SafetyClass,
+    SafetyPolicy,
+    _no_confirm_needed,
+)
 from abletonian.server import build_mcp, parse_batch
 
 HEALTH = {
@@ -457,6 +463,9 @@ class BrowserOperationTests(unittest.TestCase):
         self.assertIs(operation.safety_class, SafetyClass.TRANSFORMATIVE)
         self.assertEqual(operation.capability, "load_browser_item")
         self.assertFalse(operation.annotations().read_only_hint)
+        # The Remote Script alone sees whether a drum pad is occupied, so the
+        # policy has no local confirm rule, with or without drum_pad.
+        self.assertIs(operation.refuse_without_confirm, _no_confirm_needed)
         with self.assertRaisesRegex(ValueError, "unsupported method"):
             parse_batch([{"method": "ableton.load_browser_item", "params": {}}])
 

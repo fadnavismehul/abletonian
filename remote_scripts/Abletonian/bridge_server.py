@@ -46,7 +46,7 @@ HOST = "127.0.0.1"
 # (RFC 0004). Must match DEFAULT_BRIDGE_PORT in src/abletonian/config.py.
 PORT = 39877
 PROTOCOL_VERSION = "abletonian.bridge.v2"
-ADAPTER_VERSION = "0.12.0"
+ADAPTER_VERSION = "0.13.0"
 # The per-install key every request must carry (RFC 0004). Same path as
 # DEFAULT_BRIDGE_KEY_PATH in src/abletonian/bridge/client.py.
 KEY_PATH = os.path.join(os.path.expanduser("~"), ".abletonian", "bridge_key")
@@ -297,6 +297,10 @@ class AbletonianBridgeControlSurface(ControlSurface):
                 "set_clip_name",
                 "browse_library",
                 "load_browser_item",
+                # drum_pad and device params of load_browser_item (RFC 0005).
+                # Clients refuse a drum_pad load without it, because an
+                # older script would ignore drum_pad and replace the instrument.
+                "load_browser_item_drum_pad",
                 "create_midi_clip",
                 "get_clip_notes",
                 "write_clip_notes",

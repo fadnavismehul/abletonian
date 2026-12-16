@@ -607,6 +607,14 @@ class BrowserLoad(_Request):
     ``item`` is a ``path`` from browse_library. Without ``confirm`` the Remote
     Script refuses when the load would replace the track's instrument. Not a
     Change: it is not batchable.
+
+    ``drum_pad`` (a MIDI note 0..127 or a name such as "C1") loads onto that
+    pad of a Drum Rack; ``device`` names the rack (index, name or path) and may
+    be omitted when the track has exactly one. A pad that already has chains,
+    or whose chains cannot be read, needs ``confirm``. The Remote Script must
+    advertise ``load_browser_item_drum_pad``. Checked in Live 12.4.17 on
+    2026-12-16 for empty and occupied pads (refusal, 0 -> 1 chains, one undo
+    step); not shown: that a confirmed load replaces an occupied pad's chain.
     """
 
     OPERATION: ClassVar[str] = "load_browser_item"
@@ -614,9 +622,40 @@ class BrowserLoad(_Request):
     track: TrackRef
     item: str
     confirm: bool = False
+    drum_pad: int | str | None = None
+    device: int | str | None = None
+
+    def __post_init__(self) -> None:
+        if self.drum_pad is not None:
+            pad = self.drum_pad
+            if isinstance(pad, bool) or not isinstance(pad, (int, str)):
+                raise ValueError("drum_pad must be a MIDI note 0..127 or a note name like 'C1'")
+            if isinstance(pad, int) and not 0 <= pad <= 127:
+                raise ValueError("drum_pad must be a MIDI note from 0 to 127")
+            if isinstance(pad, str) and not pad.strip():
+                raise ValueError("drum_pad must not be empty")
+        if self.device is not None:
+            device = self.device
+            if isinstance(device, bool) or not isinstance(device, (int, str)):
+                raise ValueError("device must be an index, name, or path")
+            if isinstance(device, str) and not device.strip():
+                raise ValueError("device must not be empty")
+            if self.drum_pad is None:
+                raise ValueError("device is only used together with drum_pad")
 
     def params(self) -> dict[str, Any]:
-        return {"track": self.track, "item": self.item, "confirm": self.confirm is True}
+        out: dict[str, Any] = {
+            "track": self.track,
+            "item": self.item,
+            "confirm": self.confirm is True,
+        }
+        if self.drum_pad is not None:
+            pad = self.drum_pad
+            out["drum_pad"] = pad.strip() if isinstance(pad, str) else pad
+        if self.device is not None:
+            device = self.device
+            out["device"] = device.strip() if isinstance(device, str) else device
+        return out
 
 
 @dataclass(frozen=True)

@@ -68,7 +68,53 @@ Params: `track`, `item` (a `path` from `browse_library`), `confirm`.
 It runs in one undo step. It is not batchable: it changes the selection, may
 finish after the call returns, and a batch could not show the replace rule.
 Safety class: transformative. Capabilities: `browse_library` and
-`load_browser_item`. The Remote Script bumps to 0.8.0.
+`load_browser_item`. The Remote Script bumps to 0.8.0 (0.13.0 with drum pad
+targeting, below).
+
+### Drum pad targeting (adapter 0.13.0, partly checked in Live 12.4.17 on 2026-12-16)
+
+`load_browser_item` takes two more optional params:
+
+- `drum_pad`: a MIDI note 0..127 or a note name such as `C1` or `F#2` (Live's
+  naming, where 60 is C3). Booleans are refused.
+- `device`: the Drum Rack, as an index, name or path. If `drum_pad` is set and
+  `device` is not, the track's only `DrumGroupDevice` is used; none or several
+  is an error that lists the choices. `device` without `drum_pad` is refused.
+
+Steps with `drum_pad`:
+
+1. Find the pad in `rack.drum_pads` with `pad.note == note`; a missing pad is a
+   `not_found` error naming the available range.
+2. If `len(pad.chains) > 0`, or `pad.chains` cannot be read, and `confirm` is
+   not true, refuse with `confirmation_required`, naming the pad (note, pitch
+   name, `pad.name`) and its chains. An empty pad loads without `confirm`. The
+   track-level "track already has devices" rule does not apply, because the
+   Drum Rack is the device. The clip rule still applies, except for items
+   under `samples` or a device root, where a sample on a pad is the point.
+3. Remember the selected track, `track.view.selected_device` and
+   `rack.view.selected_drum_pad`. Select the track, select the rack as the
+   track's selected device (writable on some versions; `Song.view.select_device`
+   is the fallback) and refuse before loading if `selected_device` is not the
+   rack or cannot be read. Set `rack.view.selected_drum_pad` to the pad and
+   refuse before loading if the pad did not become selected.
+4. Call `Browser.load_item`, then restore pad, device and track in a `finally`,
+   only those that changed. Restore failures go in `warning_selection`.
+5. The result adds `drum_pad` with `device`, `note`, `pitch_name`, `name`,
+   `chains_before` and `chains_after`, and a `warning` when the two counts match
+   (the load may be pending, may have replaced a chain, or may have loaded
+   nothing).
+
+Live Object Model sources: Cycling '74 `DrumGroupDevice.view.selected_drum_pad`,
+`DrumGroupDevice.drum_pads`, `DrumPad.note`, `DrumPad.name`, `DrumPad.chains`.
+Confirmed in Live 12.4.17 on 2026-12-16 for empty pads: `load_item` loads onto
+the selected pad of the selected rack, and `chains` grows after the load (0 to
+1). Guesses still to check: `Track.View.selected_device` can be written, and
+`DrumPad.note` uses the same numbering as the pitch names here. Not shown in
+Live: that a confirmed load replaces an occupied pad's chain (the run reported
+1 to 1 and the name stayed Bassdrum), and that `daw.health` reports 0.13.0 with
+the `load_browser_item_drum_pad` capability, which the adapter requires before
+it sends `drum_pad` (unit-tested only; `bridge_server.py` was not reloaded in
+that run). See the validation log in live-control.md.
 
 ## Safety and backout
 
@@ -104,4 +150,5 @@ audio, return or main track.
 
 Code is in `remote_scripts/Abletonian/live_ops.py` (`browse_library`,
 `load_browser_item`) with the Python side in `adapters/base.py` and
-`server.py`. Not validated in Live.
+`server.py`. Browser load and browse were validated in Live 12.4.17 on 2026-12-16; drum pad
+targeting was only partly checked (see above and the validation log in live-control.md).

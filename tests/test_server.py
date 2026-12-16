@@ -167,6 +167,16 @@ class PassthroughBridge:
 
     def request(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         self.requests.append((method, params or {}))
+        if method == "daw.health":
+            return {
+                "target_daw": "ableton",
+                "adapter_type": "ableton_remote_script",
+                "adapter_version": "0.13.0",
+                "live_version": "12.4.17",
+                "protocol_version": "abletonian.bridge.v1",
+                "capabilities": ["load_browser_item", "load_browser_item_drum_pad"],
+                "unsupported_capabilities": [],
+            }
         return {"ok": True}
 
 
@@ -701,6 +711,51 @@ class BrowserToolTests(unittest.TestCase):
                 (
                     "ableton.load_browser_item",
                     {"track": 0, "item": "sounds/Pads/Warm Pad", "confirm": True},
+                ),
+            ],
+        )
+
+    def test_load_onto_a_drum_pad(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        description = tools["load_browser_item"].description
+        self.assertIn("drum_pad", description)
+        self.assertIn("confirm=true", description)
+        self.assertIn("drum_pad", tools["load_browser_item"].input_schema["properties"])
+        self.assertIn("device", tools["load_browser_item"].input_schema["properties"])
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item",
+                {"track": 0, "item": "drums/Kit", "drum_pad": "C1", "device": 1},
+            )
+        )
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item",
+                {"track": 0, "item": "drums/Kit", "drum_pad": 36, "confirm": True},
+            )
+        )
+        result = asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item", {"track": 0, "item": "drums/Kit", "drum_pad": 300}
+            )
+        )
+        self.assertIn("Nothing was changed", result.content[0].text)  # type: ignore[attr-defined]
+        self.assertEqual(
+            [r for r in self.bridge.requests if r[0] != "daw.health"],
+            [
+                (
+                    "ableton.load_browser_item",
+                    {
+                        "track": 0,
+                        "item": "drums/Kit",
+                        "confirm": False,
+                        "drum_pad": "C1",
+                        "device": 1,
+                    },
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": 0, "item": "drums/Kit", "confirm": True, "drum_pad": 36},
                 ),
             ],
         )
