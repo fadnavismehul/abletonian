@@ -31,6 +31,9 @@ class InputTrack(Track):
 
     def __init__(self, name, can_be_armed=True, monitoring=True):
         self.refuse = {}
+        # Attributes whose writes Live accepts without raising and without
+        # changing anything (arm with an unavailable input, Live 12.4.17).
+        self.ignore = set()
         super().__init__(name)
         self.available_input_routing_types = (
             Routing("Ext. In"),
@@ -50,6 +53,8 @@ class InputTrack(Track):
             raise RuntimeError(f"Live refused {key}")
         if key in ("input_routing_type", "current_monitoring_state", "arm"):
             getattr(self, "writes", []).append(key)
+        if key in getattr(self, "ignore", ()):
+            return
         super().__setattr__(key, value)
 
 
@@ -236,6 +241,41 @@ class SetTrackInputTests(unittest.TestCase):
         self.assertIs(self.kick.input_routing_type, original)
         self.assertEqual(self.kick.current_monitoring_state, 1)
         self.assertIs(self.kick.arm, False)
+
+    def test_silently_ignored_arm_raises_and_puts_earlier_writes_back(self):
+        # Live 12.4.17 ignores arm=True without raising when the input routing
+        # is unavailable (2026-12-16 Live run).
+        self.kick.ignore.add("arm")
+        original = self.kick.input_routing_type
+
+        with self.assertRaises(LiveOpsError) as caught:
+            self.call(track="Kick", routing_type="No Input", monitoring="off", arm=True)
+
+        message = str(caught.exception)
+        self.assertIn("Live did not set arm to True on 'Kick'", message)
+        self.assertIn("'No Input'", message)
+        self.assertIn("were put back", message)
+        self.assertIn("Ext. In, All Ins, No Input", caught.exception.hint)
+        self.assertIs(self.kick.input_routing_type, original)
+        self.assertEqual(self.kick.current_monitoring_state, 1)
+        self.assertIs(self.kick.arm, False)
+
+    def test_silently_ignored_arm_alone_says_nothing_else_changed(self):
+        self.kick.ignore.add("arm")
+        with self.assertRaisesRegex(LiveOpsError, "Live did not set arm to True on 'Kick'"):
+            self.call(track="Kick", arm=True)
+        self.assertIs(self.kick.arm, False)
+
+    def test_ignored_disarm_is_also_caught(self):
+        self.kick.arm = True
+        self.kick.ignore.add("arm")
+        with self.assertRaisesRegex(LiveOpsError, "Live did not set arm to False"):
+            self.call(track="Kick", arm=False)
+
+    def test_arm_is_not_checked_when_it_was_not_requested(self):
+        self.kick.ignore.add("arm")
+        result = self.call(track="Kick", monitoring="off")
+        self.assertEqual(result["monitoring"], "off")
 
     def test_a_failure_on_the_second_write_restores_only_the_first(self):
         self.kick.refuse["current_monitoring_state"] = lambda value: True
@@ -556,6 +596,18 @@ class TransportTests(unittest.TestCase):
         )
         self.assertEqual(self.song.calls, [])
         self.assertEqual(self.song.undo_steps, [])
+
+    def test_play_and_stop_carry_the_next_tick_note_and_status_does_not(self):
+        # Live 12.4.17 applies transport changes on the next engine tick
+        # (2026-12-16 Live run).
+        note = (
+            "Live applies transport changes on the next engine tick; "
+            "call transport status to confirm."
+        )
+        self.assertEqual(self.call(action="play")["note"], note)
+        self.assertEqual(self.call(action="stop")["note"], note)
+        self.assertNotIn("note", self.call(action="status"))
+        self.assertNotIn("note", self.call())
 
     def test_status_is_the_default_action(self):
         self.assertEqual(self.call()["action"], "status")

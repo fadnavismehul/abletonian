@@ -614,6 +614,21 @@ def set_track_input(song, params):
         for attribute, value in writes:
             setattr(track, attribute, value)
             written.append(attribute)
+        # Live 12.4.17 silently ignores arm=True without raising when the
+        # input routing is unavailable (for example "Ext. In" with no audio
+        # input device enabled), so read it back (2026-12-16 Live run).
+        if arm is not None and bool(_get(track, "arm", False)) != bool(arm):
+            routing = _str(_get(_get(track, "input_routing_type"), "display_name", ""))
+            options = ", ".join(
+                _str(_get(o, "display_name", ""))
+                for o in _tuple(_get(track, "available_input_routing_types", ()))
+            )
+            raise LiveOpsError(
+                f"Live did not set arm to {bool(arm)} on '{_str(track.name)}' (its input "
+                f"routing '{routing}' may be unavailable or 'No Input')",
+                "Choose an input routing that is available; "
+                f"available_input_routing_types: {options or 'none listed'}.",
+            )
     except Exception as exc:
         failed = []
         for attribute in reversed(written):
@@ -633,7 +648,8 @@ def set_track_input(song, params):
         else:
             suffix = " Nothing was changed."
         raise LiveOpsError(
-            f"could not set the input of track '{_str(track.name)}': {exc}.{suffix}"
+            f"could not set the input of track '{_str(track.name)}': {exc}.{suffix}",
+            getattr(exc, "hint", None),
         ) from exc
     return _track_input_payload(kind, index, track)
 
@@ -663,6 +679,9 @@ def select_track(song, params):
 
 
 TRANSPORT_ACTIONS = ("status", "play", "stop")
+TRANSPORT_NOTE = (
+    "Live applies transport changes on the next engine tick; call transport status to confirm."
+)
 
 
 def transport(song, params):
@@ -674,7 +693,11 @@ def transport(song, params):
     time, so it needs ``confirm`` true. Uses ``Song.is_playing``,
     ``record_mode``, ``current_song_time``, ``tempo``, ``start_playing`` and
     ``stop_playing`` (Cycling '74 LOM docs, Song; used in a local Live run on
-    2026-12-03, not re-run for this change).
+    2026-12-03). Live 12.4.17 applies ``start_playing``, ``stop_playing`` and
+    ``record_mode`` on the next engine tick, so reading ``is_playing`` or
+    ``record_mode`` right after returns the state from before the call
+    (2026-12-16 Live run). For "play" and "stop" the result carries a
+    ``note`` saying so; "status" does not.
     """
 
     action = params.get("action", "status")
@@ -716,13 +739,16 @@ def transport(song, params):
             song.current_song_time = float(time_beats)
         song.record_mode = bool(record)
         start()
-    return {
+    result = {
         "action": action,
         "is_playing": bool(_get(song, "is_playing", False)),
         "record_mode": bool(_get(song, "record_mode", False)),
         "time_beats": float(_get(song, "current_song_time", 0.0)),
         "tempo": float(_get(song, "tempo", 0.0)),
     }
+    if action != "status":
+        result["note"] = TRANSPORT_NOTE
+    return result
 
 
 def set_device_sidechain(song, params):
