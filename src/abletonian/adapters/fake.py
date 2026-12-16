@@ -34,8 +34,11 @@ from abletonian.adapters.base import (
     RoutingChange,
     SidechainChange,
     TrackCreate,
+    TrackInputChange,
     TrackPropertiesChange,
     TrackQuery,
+    TrackSelect,
+    TransportRequest,
     UndoRequest,
     UnsupportedOperation,
 )
@@ -284,6 +287,9 @@ class FakeAbletonAdapter:
     def set_track_output_routing(self, change: RoutingChange) -> dict[str, Any]:
         raise UnsupportedOperation(RoutingChange.OPERATION)
 
+    def set_track_input(self, change: TrackInputChange) -> dict[str, Any]:
+        raise UnsupportedOperation(TrackInputChange.OPERATION)
+
     def set_track_properties(self, change: TrackPropertiesChange) -> dict[str, Any]:
         raise UnsupportedOperation(TrackPropertiesChange.OPERATION)
 
@@ -328,6 +334,12 @@ class FakeAbletonAdapter:
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
         raise UnsupportedOperation(BrowserLoad.OPERATION)
+
+    def select_track(self, request: TrackSelect) -> dict[str, Any]:
+        raise UnsupportedOperation(TrackSelect.OPERATION)
+
+    def transport(self, request: TransportRequest) -> dict[str, Any]:
+        raise UnsupportedOperation(TransportRequest.OPERATION)
 
     def get_clip_notes(self, query: ClipNotesQuery) -> dict[str, Any]:
         raise UnsupportedOperation(ClipNotesQuery.OPERATION)

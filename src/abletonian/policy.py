@@ -26,6 +26,8 @@ from abletonian.adapters.base import (
     ClipNotesWrite,
     DawAdapter,
     DeviceDelete,
+    TrackInputChange,
+    TransportRequest,
     UndoRequest,
     UnsupportedOperation,
 )
@@ -94,6 +96,17 @@ def _undo_confirm(request: UndoRequest) -> str | None:
     return None
 
 
+def _transport_confirm(request: TransportRequest) -> str | None:
+    # Same rule as the Remote Script (live_ops.transport), checked here first
+    # so nothing is sent.
+    if request.action == "play" and request.record and request.confirm is not True:
+        return (
+            "Playing with record on writes into the Live Set in real time. Check with the "
+            "user first, then send confirm=true. Nothing was changed."
+        )
+    return None
+
+
 def _batch_confirm(batch: Batch) -> str | None:
     # Same rule and wording as the Remote Script (live_ops.batch), checked here
     # first so nothing is sent.
@@ -111,6 +124,15 @@ def _batch_confirm(batch: Batch) -> str | None:
             return (
                 f"operation {position} (ableton.write_clip_notes) with mode \"replace\" needs "
                 "\"confirm\": true inside a batch; nothing was changed"
+            )
+        if (
+            isinstance(operation, TrackInputChange)
+            and operation.arm is True
+            and operation.confirm is not True
+        ):
+            return (
+                f'operation {position} (ableton.set_track_input) with "arm": true needs '
+                '"confirm": true inside a batch; nothing was changed'
             )
     return None
 
@@ -149,6 +171,25 @@ _OPERATIONS = (
         SafetyClass.TRANSFORMATIVE,
         "set_chain_properties",
         repeatable=True,
+    ),
+    # Arming a track while Live is already recording starts recording onto it,
+    # so that needs confirm=true; the Remote Script checks whether Live is
+    # recording (it alone knows). In a batch every arm=true needs confirm
+    # (_batch_confirm).
+    Operation(
+        "set_track_input", SafetyClass.TRANSFORMATIVE, "set_track_input", repeatable=True
+    ),
+    # Selection changes the view, not the music.
+    Operation("select_track", SafetyClass.ADDITIVE, "select_track", repeatable=True),
+    # Playing changes the transport; recording writes into the Set in real
+    # time, so it needs confirm=true. "status" only reads, so it logs as a read.
+    Operation(
+        "transport",
+        SafetyClass.REALTIME,
+        "transport",
+        repeatable=False,
+        refuse_without_confirm=_transport_confirm,
+        is_preview=lambda request: request.action == "status",
     ),
     Operation("set_mixer", SafetyClass.TRANSFORMATIVE, "set_mixer", repeatable=True),
     Operation(

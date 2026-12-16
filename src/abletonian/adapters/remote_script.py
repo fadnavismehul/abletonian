@@ -38,8 +38,11 @@ from abletonian.adapters.base import (
     RoutingChange,
     SidechainChange,
     TrackCreate,
+    TrackInputChange,
     TrackPropertiesChange,
     TrackQuery,
+    TrackSelect,
+    TransportRequest,
     UndoRequest,
 )
 from abletonian.bridge.client import BridgeConnectionError, BridgeRefusedError
@@ -174,6 +177,9 @@ class RemoteScriptAdapter:
     def set_track_output_routing(self, change: RoutingChange) -> dict[str, Any]:
         return self._send(change)
 
+    def set_track_input(self, change: TrackInputChange) -> dict[str, Any]:
+        return self._send(change)
+
     def set_track_properties(self, change: TrackPropertiesChange) -> dict[str, Any]:
         return self._send(change)
 
@@ -220,6 +226,12 @@ class RemoteScriptAdapter:
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
         return self._send(change)
+
+    def select_track(self, request: TrackSelect) -> dict[str, Any]:
+        return self._send(request)
+
+    def transport(self, request: TransportRequest) -> dict[str, Any]:
+        return self._send(request)
 
     def create_midi_clip(self, change: MidiClipCreate) -> dict[str, Any]:
         return self._send(change)

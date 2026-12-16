@@ -32,6 +32,11 @@ MAX_RACK_DEPTH = 4
 # no name filter, each parameter is shortened (Operator has about 250).
 MAX_FULL_PARAMETERS = 40
 
+# Track.current_monitoring_state: 0 = In, 1 = Auto, 2 = Off (Cycling '74 LOM
+# docs, Track; confirmed in a local Live run on 2026-12-03).
+MONITORING_STATES = {"in": 0, "auto": 1, "off": 2}
+MONITORING_NAMES = {0: "in", 1: "auto", 2: "off"}
+
 BATCHABLE_METHODS = (
     "ableton.set_device_parameter",
     "ableton.set_track_output_routing",
@@ -49,6 +54,7 @@ BATCHABLE_METHODS = (
     "ableton.set_clip_name",
     "ableton.create_midi_clip",
     "ableton.write_clip_notes",
+    "ableton.set_track_input",
 )
 
 
@@ -444,6 +450,278 @@ def set_track_output_routing(song, params):
         "track": _track_ref_payload(kind, index, track),
         "before": before,
         "after": _routing_payload(track),
+    }
+
+
+def _check_monitoring(value):
+    """Return a monitoring state 0..2 for ``value``, or None for None."""
+
+    if value is None:
+        return None
+    choices = ", ".join(f"{name} ({state})" for name, state in MONITORING_STATES.items())
+    hint = "Use 'in', 'auto' or 'off' (or 0, 1, 2)."
+    if isinstance(value, bool):
+        raise InvalidValue(f"monitoring must be one of {choices}, got {value!r}", hint)
+    if isinstance(value, int):
+        if value in MONITORING_NAMES:
+            return value
+        raise InvalidValue(f"monitoring must be one of {choices}, got {value!r}", hint)
+    if isinstance(value, str):
+        state = MONITORING_STATES.get(value.strip().lower())
+        if state is not None:
+            return state
+    raise InvalidValue(f"monitoring must be one of {choices}, got {value!r}", hint)
+
+
+def _check_track_input_params(params):
+    """Validate ``set_track_input`` arguments without touching Live objects.
+
+    Returns ``(routing_type, monitoring_state, arm)``; each is None when not
+    asked for. At least one must be given. ``confirm``, if present, must be a
+    real bool (it only matters with ``arm``; see ``set_track_input``).
+    """
+
+    routing_type = params.get("routing_type")
+    if routing_type is not None and not (
+        isinstance(routing_type, str) and routing_type.strip()
+    ):
+        raise InvalidValue(f"routing_type must be non-empty text, got {routing_type!r}")
+    monitoring = _check_monitoring(params.get("monitoring"))
+    arm = params.get("arm")
+    if arm is not None and not isinstance(arm, bool):
+        raise InvalidValue(f"arm must be true or false, got {arm!r}")
+    if "confirm" in params and not isinstance(params["confirm"], bool):
+        raise InvalidValue("confirm must be true or false")
+    if routing_type is None and monitoring is None and arm is None:
+        raise InvalidValue("set_track_input needs at least one of routing_type, monitoring, arm")
+    return routing_type, monitoring, arm
+
+
+def _match_input_routing(track, wanted):
+    """The input routing type of ``track`` named ``wanted``: exact, then any case."""
+
+    options = _tuple(_get(track, "available_input_routing_types", ()))
+    text = wanted.strip()
+    for matcher in (lambda name: name == text, lambda name: name.lower() == text.lower()):
+        matches = [o for o in options if matcher(_str(_get(o, "display_name", "")))]
+        if matches:
+            return matches[0]
+    names = ", ".join(_str(_get(o, "display_name", "")) for o in options) or "(none)"
+    raise InvalidValue(
+        f"track '{_str(track.name)}' has no input routing type '{wanted}'. Choices: {names}",
+        "Use one of the names listed: they are every input Live offers this track right now.",
+    )
+
+
+def _input_routing_name(track):
+    routing = _get(track, "input_routing_type")
+    return _str(_get(routing, "display_name", "")) if routing is not None else None
+
+
+def _track_input_payload(kind, index, track):
+    state = _get(track, "current_monitoring_state")
+    state = int(state) if isinstance(state, (int, float)) and not isinstance(state, bool) else None
+    return {
+        "track": _track_ref_payload(kind, index, track),
+        "input_routing_type": _input_routing_name(track),
+        "available_input_routing_types": [
+            _str(_get(o, "display_name", ""))
+            for o in _tuple(_get(track, "available_input_routing_types", ()))
+        ],
+        "monitoring": MONITORING_NAMES.get(state),
+        "monitoring_state": state,
+        "arm": bool(_get(track, "arm", False)),
+    }
+
+
+def set_track_input(song, params):
+    """Set a track's input routing type, monitoring state and/or record arm.
+
+    Transformative. Send at least one of ``routing_type`` (a name from
+    ``Track.available_input_routing_types``, exact match first, then
+    case-insensitive), ``monitoring`` (0..2 or "in"/"auto"/"off") and ``arm``
+    (true/false). Only regular tracks: return and main tracks have no input.
+    Arming a track while Live is playing with record mode (or session record)
+    on makes it record immediately, so that case needs ``confirm`` true; an
+    already armed track, or any other state, does not. Uses
+    ``Track.input_routing_type``, ``available_input_routing_types``,
+    ``current_monitoring_state`` and ``arm``/``can_be_armed`` (Cycling '74 LOM
+    docs, Track; monitoring values checked in a local Live run on 2026-12-03,
+    not re-run for this change), and ``Song.is_playing``, ``record_mode`` and
+    ``session_record`` (LOM docs, Song; the confirm check is not validated in
+    Live). Every field is checked before any is
+    written, and if a later write fails the earlier ones are put back.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    if kind != "track":
+        raise InvalidValue(
+            f"set_track_input works on regular tracks, not the {kind} track "
+            f"'{_str(track.name)}'",
+            TRACK_HINT,
+        )
+    routing_type, monitoring, arm = _check_track_input_params(params)
+    confirm = params.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise InvalidValue("confirm must be true or false")
+
+    # Check every request before the first write.
+    new_routing = None
+    if routing_type is not None:
+        new_routing = _match_input_routing(track, routing_type)
+    if monitoring is not None and _get(track, "current_monitoring_state") is None:
+        raise NotSupported(
+            f"track '{_str(track.name)}' does not expose a monitoring state",
+            "Set monitoring in Live yourself.",
+        )
+    if arm is not None and not bool(_get(track, "can_be_armed", True)):
+        raise InvalidValue(
+            f"track '{_str(track.name)}' cannot be armed",
+            "Only tracks that can record can be armed; use list_tracks to see the tracks.",
+        )
+
+    # Arming while Live is playing with recording enabled starts recording onto
+    # the track at once, so it needs an explicit confirm. Checked before
+    # anything is recorded or written.
+    if (
+        arm is True
+        and not bool(_get(track, "arm", False))
+        and bool(_get(song, "is_playing", False))
+        and (bool(_get(song, "record_mode", False)) or bool(_get(song, "session_record", False)))
+        and confirm is not True
+    ):
+        raise NeedsConfirmation(
+            f"Live is playing with record enabled, so arming '{_str(track.name)}' starts "
+            "recording onto it immediately. Pass confirm=true only if you want to record. "
+            "Nothing was changed."
+        )
+
+    previous = {
+        "input_routing_type": _get(track, "input_routing_type"),
+        "current_monitoring_state": _get(track, "current_monitoring_state"),
+        "arm": _get(track, "arm"),
+    }
+    writes = []
+    if new_routing is not None:
+        writes.append(("input_routing_type", new_routing))
+    if monitoring is not None:
+        writes.append(("current_monitoring_state", monitoring))
+    if arm is not None:
+        writes.append(("arm", arm))
+
+    written = []
+    try:
+        for attribute, value in writes:
+            setattr(track, attribute, value)
+            written.append(attribute)
+    except Exception as exc:
+        failed = []
+        for attribute in reversed(written):
+            if previous[attribute] is None:
+                continue
+            try:
+                setattr(track, attribute, previous[attribute])
+            except Exception:
+                failed.append(attribute)
+        if failed:
+            suffix = (
+                f" Putting these back failed: {', '.join(failed)}; check track "
+                f"'{_str(track.name)}' in Live or press Undo."
+            )
+        elif written:
+            suffix = " The settings already changed were put back."
+        else:
+            suffix = " Nothing was changed."
+        raise LiveOpsError(
+            f"could not set the input of track '{_str(track.name)}': {exc}.{suffix}"
+        ) from exc
+    return _track_input_payload(kind, index, track)
+
+
+def select_track(song, params):
+    """Select a track in Live's view (any track, including return and main).
+
+    Changes only which track is selected, not the music. Uses
+    ``Song.view.selected_track`` (Cycling '74 LOM docs, Song.View; used in a
+    local Live run on 2026-12-03, not re-run for this change).
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    view = _get(song, "view")
+    if view is None:
+        raise NotSupported(
+            "this version of Live does not expose Song.view to scripts",
+            "Select the track in Live yourself.",
+        )
+    view.selected_track = track
+    if not _is_selected(view, track):
+        raise LiveOpsError(
+            f"Live did not select track '{_str(track.name)}'",
+            "Select the track in Live yourself.",
+        )
+    return {"track": _track_ref_payload(kind, index, track)}
+
+
+TRANSPORT_ACTIONS = ("status", "play", "stop")
+
+
+def transport(song, params):
+    """Read or control playback: "status", "play" or "stop".
+
+    "status" reads only. "stop" stops playback and turns recording off. "play"
+    starts playback, optionally from ``time_beats``; with ``record`` true it
+    also turns on Live's record mode, which writes into the Live Set in real
+    time, so it needs ``confirm`` true. Uses ``Song.is_playing``,
+    ``record_mode``, ``current_song_time``, ``tempo``, ``start_playing`` and
+    ``stop_playing`` (Cycling '74 LOM docs, Song; used in a local Live run on
+    2026-12-03, not re-run for this change).
+    """
+
+    action = params.get("action", "status")
+    if action not in TRANSPORT_ACTIONS:
+        raise InvalidValue(
+            f"transport action must be one of {', '.join(TRANSPORT_ACTIONS)}, got {action!r}"
+        )
+    confirm = params.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise InvalidValue("confirm must be true or false")
+    record = params.get("record", False)
+    if not isinstance(record, bool):
+        raise InvalidValue("record must be true or false")
+    if record and action != "play":
+        raise InvalidValue("record can only be used with action 'play'")
+    time_beats = params.get("time_beats")
+    if time_beats is not None:
+        if action != "play":
+            raise InvalidValue("time_beats can only be used with action 'play'")
+        time_beats = _number(time_beats, "time_beats", minimum=0.0)
+    if action == "play" and record and not confirm:
+        raise NeedsConfirmation(
+            "playing with record on writes into the Live Set in real time. "
+            "Nothing was changed.",
+            "Show the user what would happen and ask them. Send confirm=true only if they agree.",
+        )
+
+    if action == "stop":
+        stop = getattr(song, "stop_playing", None)
+        if not callable(stop):
+            raise NotSupported("Live does not let this script stop playback")
+        stop()
+        song.record_mode = False
+    elif action == "play":
+        start = getattr(song, "start_playing", None)
+        if not callable(start):
+            raise NotSupported("Live does not let this script start playback")
+        if time_beats is not None:
+            song.current_song_time = float(time_beats)
+        song.record_mode = bool(record)
+        start()
+    return {
+        "action": action,
+        "is_playing": bool(_get(song, "is_playing", False)),
+        "record_mode": bool(_get(song, "record_mode", False)),
+        "time_beats": float(_get(song, "current_song_time", 0.0)),
+        "tempo": float(_get(song, "tempo", 0.0)),
     }
 
 
@@ -1288,6 +1566,9 @@ def prepare_batch(song, params):
                     )
                 if operation_params.get("notes") is not None:
                     _check_notes(operation_params["notes"], clip_length)
+            elif operation["method"] == "ableton.set_track_input":
+                _required(operation_params, "track")
+                _check_track_input_params(operation_params)
             elif operation["method"] == "ableton.write_clip_notes":
                 if "notes" in operation_params:
                     _check_notes(operation_params["notes"])
@@ -1322,6 +1603,22 @@ def prepare_batch(song, params):
             # Keep the kind and hint of the underlying error.
             wrapped = type(exc)(f"operation {position}: {exc}; nothing was changed", exc.hint)
             raise wrapped from exc
+
+    # Arming a track starts recording if Live is already recording, and inside
+    # a batch that state can change between operations, so every arm=true
+    # carries its own confirm.
+    for position, operation in enumerate(operations):
+        operation_params = operation.get("params", {})
+        if (
+            operation["method"] == "ableton.set_track_input"
+            and isinstance(operation_params, dict)
+            and operation_params.get("arm") is True
+            and operation_params.get("confirm") is not True
+        ):
+            raise NeedsConfirmation(
+                f'operation {position} (ableton.set_track_input) with "arm": true needs '
+                '"confirm": true inside a batch; nothing was changed'
+            )
 
     # A replace removes notes the caller may not have seen, and inside a batch
     # there is no preview, so it must carry its own confirm like a delete.
@@ -4138,6 +4435,9 @@ _HANDLERS = {
     "ableton.create_midi_clip": create_midi_clip,
     "ableton.get_clip_notes": get_clip_notes,
     "ableton.write_clip_notes": write_clip_notes,
+    "ableton.set_track_input": set_track_input,
+    "ableton.select_track": select_track,
+    "ableton.transport": transport,
     "ableton.browse_library": browse_library,
     "ableton.load_browser_item": load_browser_item,
     "ableton.batch": batch,

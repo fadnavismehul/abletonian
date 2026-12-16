@@ -462,6 +462,63 @@ class TrackPropertiesChange(_Request):
 
 
 @dataclass(frozen=True)
+class TrackInputChange(_Request):
+    """Set a regular track's input routing type, monitoring state and/or arm.
+
+    At least one of ``routing_type``, ``monitoring`` (0..2 or "in"/"auto"/
+    "off") and ``arm`` is required. ``confirm`` is needed to arm a track while
+    Live is playing with recording on (the Remote Script checks that; in a
+    batch every ``arm`` true needs it). The Remote Script's ``set_track_input``
+    in live_ops.py checks the same rules again.
+    """
+
+    OPERATION: ClassVar[str] = "set_track_input"
+    MONITORING_NAMES: ClassVar[tuple[str, ...]] = ("in", "auto", "off")
+
+    track: TrackRef
+    routing_type: str | None = None
+    monitoring: int | str | None = None
+    arm: bool | None = None
+    confirm: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.track, bool):
+            raise ValueError("track must be an index or a name")
+        if not isinstance(self.confirm, bool):
+            raise ValueError("confirm must be true or false")
+        if self.routing_type is not None and (
+            not isinstance(self.routing_type, str) or not self.routing_type.strip()
+        ):
+            raise ValueError("routing_type must be non-empty text")
+        monitoring = self.monitoring
+        if monitoring is not None:
+            if isinstance(monitoring, bool):
+                valid = False
+            elif isinstance(monitoring, int):
+                valid = monitoring in (0, 1, 2)
+            else:
+                valid = (
+                    isinstance(monitoring, str)
+                    and monitoring.strip().lower() in self.MONITORING_NAMES
+                )
+            if not valid:
+                raise ValueError("monitoring must be 0, 1, 2, 'in', 'auto' or 'off'")
+        if self.arm is not None and not isinstance(self.arm, bool):
+            raise ValueError("arm must be true or false")
+        if self.routing_type is None and monitoring is None and self.arm is None:
+            raise ValueError("send at least one of routing_type, monitoring, arm")
+
+    def params(self) -> dict[str, Any]:
+        out = super().params()
+        # Send confirm only when true, so ordinary requests are unchanged.
+        if self.confirm is True:
+            out["confirm"] = True
+        else:
+            out.pop("confirm", None)
+        return out
+
+
+@dataclass(frozen=True)
 class DevicePropertiesChange(_Request):
     """Rename a device; ``device`` may be a path inside racks."""
 
@@ -562,9 +619,71 @@ class BrowserLoad(_Request):
         return {"track": self.track, "item": self.item, "confirm": self.confirm is True}
 
 
+@dataclass(frozen=True)
+class TrackSelect(_Request):
+    """Select a track (any kind) in Live's view. Not a Change: not batchable."""
+
+    OPERATION: ClassVar[str] = "select_track"
+
+    track: TrackRef
+
+    def __post_init__(self) -> None:
+        if isinstance(self.track, bool):
+            raise ValueError("track must be an index or a name")
+
+
+@dataclass(frozen=True)
+class TransportRequest(_Request):
+    """Read or control playback: ``action`` is "status", "play" or "stop".
+
+    ``record`` (play only) turns on Live's record mode and needs
+    ``confirm=True``, because it writes into the Live Set in real time.
+    ``time_beats`` (play only) is where playback starts. Not a Change.
+    """
+
+    OPERATION: ClassVar[str] = "transport"
+    ACTIONS: ClassVar[tuple[str, ...]] = ("status", "play", "stop")
+
+    action: str = "status"
+    time_beats: float | None = None
+    record: bool = False
+    confirm: bool = False
+
+    def __post_init__(self) -> None:
+        if self.action not in self.ACTIONS:
+            raise ValueError(f"action must be one of {', '.join(self.ACTIONS)}")
+        if not isinstance(self.confirm, bool):
+            raise ValueError("confirm must be true or false")
+        if not isinstance(self.record, bool):
+            raise ValueError("record must be true or false")
+        if self.record and self.action != "play":
+            raise ValueError("record can only be used with action 'play'")
+        if self.time_beats is not None:
+            if self.action != "play":
+                raise ValueError("time_beats can only be used with action 'play'")
+            if (
+                isinstance(self.time_beats, bool)
+                or not isinstance(self.time_beats, (int, float))
+                or not math.isfinite(self.time_beats)
+                or self.time_beats < 0
+            ):
+                raise ValueError("time_beats must be a number of beats, 0 or more")
+
+    def params(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "action": self.action,
+            "record": self.record,
+            "confirm": self.confirm,
+        }
+        if self.time_beats is not None:
+            out["time_beats"] = float(self.time_beats)
+        return out
+
+
 Change = (
     ParameterChange
     | RoutingChange
+    | TrackInputChange
     | TrackPropertiesChange
     | DevicePropertiesChange
     | ChainPropertiesChange
@@ -584,6 +703,7 @@ Change = (
 CHANGE_TYPES: tuple[type[_Request], ...] = (
     ParameterChange,
     RoutingChange,
+    TrackInputChange,
     TrackPropertiesChange,
     DevicePropertiesChange,
     ChainPropertiesChange,
@@ -729,6 +849,8 @@ class DawAdapter(Protocol):
 
     def set_track_output_routing(self, change: RoutingChange) -> dict[str, Any]: ...
 
+    def set_track_input(self, change: TrackInputChange) -> dict[str, Any]: ...
+
     def set_track_properties(self, change: TrackPropertiesChange) -> dict[str, Any]: ...
 
     def set_device_properties(self, change: DevicePropertiesChange) -> dict[str, Any]: ...
@@ -754,6 +876,10 @@ class DawAdapter(Protocol):
     def set_clip_name(self, change: ClipNameChange) -> dict[str, Any]: ...
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]: ...
+
+    def select_track(self, request: TrackSelect) -> dict[str, Any]: ...
+
+    def transport(self, request: TransportRequest) -> dict[str, Any]: ...
 
     def create_midi_clip(self, change: MidiClipCreate) -> dict[str, Any]: ...
 

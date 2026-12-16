@@ -15,7 +15,10 @@ from abletonian.adapters.base import (
     DeviceInsert,
     MidiClipCreate,
     MixerChange,
+    TrackInputChange,
     TrackQuery,
+    TrackSelect,
+    TransportRequest,
     UndoRequest,
     UnsupportedOperation,
     _check_note_list,
@@ -146,6 +149,133 @@ class ClipNameChangeTests(unittest.TestCase):
             ClipNameChange(track=1, clip="#2", name="").params(),
             {"track": 1, "clip": "#2", "name": ""},
         )
+
+
+class TrackInputChangeTests(unittest.TestCase):
+    def test_operation_name_and_batchability(self) -> None:
+        self.assertEqual(TrackInputChange.OPERATION, "set_track_input")
+        change = TrackInputChange(track=0, arm=True)
+        self.assertEqual(Batch(operations=(change,)).operations, (change,))
+
+    def test_params_leave_out_unset_fields(self) -> None:
+        full = TrackInputChange(track="Vox", routing_type="Ext. In", monitoring="auto", arm=False)
+        self.assertEqual(
+            full.params(),
+            {"track": "Vox", "routing_type": "Ext. In", "monitoring": "auto", "arm": False},
+        )
+        monitoring_only = TrackInputChange(track=1, monitoring=0)
+        self.assertEqual(monitoring_only.params(), {"track": 1, "monitoring": 0})
+
+    def test_confirm_is_sent_only_when_true(self) -> None:
+        self.assertIs(TrackInputChange(track=0, arm=True).confirm, False)
+        self.assertEqual(TrackInputChange(track=0, arm=True).params(), {"track": 0, "arm": True})
+        self.assertEqual(
+            TrackInputChange(track=0, arm=True, confirm=False).params(),
+            {"track": 0, "arm": True},
+        )
+        self.assertEqual(
+            TrackInputChange(track=0, arm=True, confirm=True).params(),
+            {"track": 0, "arm": True, "confirm": True},
+        )
+
+    def test_confirm_must_be_a_bool(self) -> None:
+        for bad in ("true", 1, 0, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TrackInputChange(track=0, arm=True, confirm=bad)  # type: ignore[arg-type]
+
+    def test_monitoring_accepts_numbers_and_names(self) -> None:
+        for good in (0, 1, 2, "in", "auto", "off", "IN", " Off "):
+            with self.subTest(good=good):
+                self.assertEqual(TrackInputChange(track=0, monitoring=good).monitoring, good)
+
+    def test_bad_requests_are_refused_up_front(self) -> None:
+        for bad in (
+            {"track": 0},
+            {"track": 0, "routing_type": None, "monitoring": None, "arm": None},
+            {"track": True, "arm": True},
+            {"track": 0, "routing_type": ""},
+            {"track": 0, "routing_type": "  "},
+            {"track": 0, "routing_type": 3},
+            {"track": 0, "monitoring": 3},
+            {"track": 0, "monitoring": -1},
+            {"track": 0, "monitoring": True},
+            {"track": 0, "monitoring": 1.0},
+            {"track": 0, "monitoring": "loud"},
+            {"track": 0, "arm": "yes"},
+            {"track": 0, "arm": 1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TrackInputChange(**bad)  # type: ignore[arg-type]
+
+    def test_is_frozen(self) -> None:
+        change = TrackInputChange(track=0, arm=True)
+        with self.assertRaises(AttributeError):
+            change.arm = False  # type: ignore[misc]
+
+
+class TrackSelectTests(unittest.TestCase):
+    def test_params_and_operation(self) -> None:
+        self.assertEqual(TrackSelect.OPERATION, "select_track")
+        self.assertEqual(TrackSelect(track="return:0").params(), {"track": "return:0"})
+        self.assertEqual(TrackSelect(track=0).params(), {"track": 0})
+
+    def test_bool_track_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            TrackSelect(track=True)  # type: ignore[arg-type]
+
+    def test_is_not_a_batch_member(self) -> None:
+        with self.assertRaises(TypeError):
+            Batch(operations=(TrackSelect(track=0),))  # type: ignore[arg-type]
+
+
+class TransportRequestTests(unittest.TestCase):
+    def test_defaults_are_a_status_read(self) -> None:
+        request = TransportRequest()
+        self.assertEqual(TransportRequest.OPERATION, "transport")
+        self.assertEqual(
+            request.params(), {"action": "status", "record": False, "confirm": False}
+        )
+
+    def test_play_params(self) -> None:
+        self.assertEqual(
+            TransportRequest(action="play", time_beats=8, record=True, confirm=True).params(),
+            {"action": "play", "time_beats": 8.0, "record": True, "confirm": True},
+        )
+        self.assertEqual(
+            TransportRequest(action="play", time_beats=0).params()["time_beats"], 0.0
+        )
+
+    def test_stop_params(self) -> None:
+        self.assertEqual(
+            TransportRequest(action="stop").params(),
+            {"action": "stop", "record": False, "confirm": False},
+        )
+
+    def test_bad_requests_are_refused_up_front(self) -> None:
+        for bad in (
+            {"action": "pause"},
+            {"action": "PLAY"},
+            {"action": None},
+            {"action": "play", "confirm": "true"},
+            {"action": "play", "confirm": 1},
+            {"action": "play", "record": "yes"},
+            {"action": "play", "record": 1},
+            {"action": "status", "record": True},
+            {"action": "stop", "record": True, "confirm": True},
+            {"action": "status", "time_beats": 4},
+            {"action": "stop", "time_beats": 0},
+            {"action": "play", "time_beats": -1},
+            {"action": "play", "time_beats": float("nan")},
+            {"action": "play", "time_beats": float("inf")},
+            {"action": "play", "time_beats": True},
+            {"action": "play", "time_beats": "4"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TransportRequest(**bad)  # type: ignore[arg-type]
+
+    def test_is_not_a_batch_member(self) -> None:
+        with self.assertRaises(TypeError):
+            Batch(operations=(TransportRequest(),))  # type: ignore[arg-type]
 
 
 class MidiRequestTests(unittest.TestCase):

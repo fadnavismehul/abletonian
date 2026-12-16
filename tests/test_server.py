@@ -840,3 +840,204 @@ class ClipToolTests(unittest.TestCase):
         )
         self.assertIn("Nothing was changed.", text)
         self.assertEqual(self.bridge.requests, [])
+
+
+class InputAndTransportToolTests(unittest.TestCase):
+    """set_track_input, select_track and transport (adapter 0.11.0)."""
+
+    def setUp(self) -> None:
+        self.bridge = PassthroughBridge()
+        self.mcp = build_mcp(AbletonianConfig(), bridge=self.bridge)
+        self.tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+
+    def call(self, tool: str, args: dict[str, object]) -> str:
+        return tool_text(asyncio.run(self.mcp.call_tool(tool, args)))
+
+    def call_expecting_no_request(self, tool: str, args: dict[str, object]) -> None:
+        try:
+            asyncio.run(self.mcp.call_tool(tool, args))
+        except Exception:  # noqa: BLE001 - a validation error is an acceptable refusal
+            pass
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_annotations_follow_the_safety_classes(self) -> None:
+        for name in ("set_track_input", "select_track", "transport"):
+            self.assertFalse(self.tools[name].annotations.read_only_hint)
+        self.assertTrue(self.tools["set_track_input"].annotations.idempotent_hint)
+        self.assertTrue(self.tools["select_track"].annotations.idempotent_hint)
+        self.assertFalse(self.tools["transport"].annotations.idempotent_hint)
+
+    def test_docstrings_say_what_changes(self) -> None:
+        def words(tool: str) -> str:
+            return " ".join((self.tools[tool].description or "").split())
+
+        self.assertIn("Changes the Live Set", words("set_track_input"))
+        self.assertIn("undo step", words("set_track_input"))
+        self.assertIn("not an undo step", words("select_track"))
+        description = words("transport")
+        self.assertIn("confirm=true", description)
+        self.assertIn("writes into the Live Set in real time", description)
+        self.assertIn("status", description)
+
+    def test_set_track_input_reaches_the_bridge(self) -> None:
+        self.call(
+            "set_track_input",
+            {"track": "Vox", "routing_type": "Ext. In", "monitoring": "auto", "arm": True},
+        )
+        self.call("set_track_input", {"track": 2, "monitoring": 0})
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                (
+                    "ableton.set_track_input",
+                    {"track": "Vox", "routing_type": "Ext. In", "monitoring": "auto", "arm": True},
+                ),
+                ("ableton.set_track_input", {"track": 2, "monitoring": 0}),
+            ],
+        )
+
+    def test_set_track_input_confirm_is_sent_only_when_true(self) -> None:
+        self.call("set_track_input", {"track": "Vox", "arm": True, "confirm": True})
+        self.call("set_track_input", {"track": "Vox", "arm": True, "confirm": False})
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.set_track_input", {"track": "Vox", "arm": True, "confirm": True}),
+                ("ableton.set_track_input", {"track": "Vox", "arm": True}),
+            ],
+        )
+
+    def test_set_track_input_rejects_a_non_bool_confirm_before_the_bridge(self) -> None:
+        for bad in ("true", 1, "yes"):
+            with self.subTest(bad=bad):
+                self.call_expecting_no_request(
+                    "set_track_input", {"track": "Vox", "arm": True, "confirm": bad}
+                )
+
+    def test_docstrings_explain_the_recording_arm_confirm(self) -> None:
+        for tool in ("set_track_input", "apply_batch"):
+            with self.subTest(tool=tool):
+                description = " ".join((self.tools[tool].description or "").split())
+                self.assertIn("starts recording", description)
+                self.assertIn(
+                    "confirm=true",
+                    description.replace('"confirm": true', "confirm=true"),
+                )
+        self.assertIn("confirm", self.tools["set_track_input"].input_schema["properties"])
+
+    def test_batched_arm_needs_confirm_and_sends_nothing_without_it(self) -> None:
+        text = self.call(
+            "apply_batch",
+            {
+                "operations": [
+                    {"method": "ableton.set_track_input", "params": {"track": "Vox", "arm": True}}
+                ]
+            },
+        )
+        self.assertIn('operation 0 (ableton.set_track_input) with "arm": true needs', text)
+        self.assertEqual(self.bridge.requests, [])
+
+        operations = [
+            {
+                "method": "ableton.set_track_input",
+                "params": {"track": "Vox", "arm": True, "confirm": True},
+            }
+        ]
+        self.call("apply_batch", {"operations": operations})
+        self.assertEqual(self.bridge.requests, [("ableton.batch", {"operations": operations})])
+
+    def test_set_track_input_without_a_change_never_reaches_the_bridge(self) -> None:
+        text = self.call("set_track_input", {"track": "Vox"})
+        self.assertIn("at least one of routing_type, monitoring, arm", text)
+        self.assertIn("Nothing was changed.", text)
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_set_track_input_rejects_bad_values_before_the_bridge(self) -> None:
+        text = self.call("set_track_input", {"track": "Vox", "monitoring": "loud"})
+        self.assertIn("monitoring must be", text)
+        self.assertEqual(self.bridge.requests, [])
+        for bad in ({"arm": "yes"}, {"arm": 1}, {"arm": "true"}):
+            with self.subTest(bad=bad):
+                self.call_expecting_no_request("set_track_input", {"track": "Vox", **bad})
+
+    def test_set_track_input_can_be_batched(self) -> None:
+        operations = [
+            {
+                "method": "ableton.set_track_input",
+                "params": {"track": "Vox", "monitoring": "off", "arm": False},
+            }
+        ]
+        self.call("apply_batch", {"operations": operations})
+        self.assertEqual(self.bridge.requests, [("ableton.batch", {"operations": operations})])
+        self.assertIn("ableton.set_track_input", self.tools["apply_batch"].description)
+
+    def test_select_track_and_transport_cannot_be_batched(self) -> None:
+        for method in ("ableton.select_track", "ableton.transport"):
+            with self.subTest(method=method):
+                text = self.call(
+                    "apply_batch", {"operations": [{"method": method, "params": {"track": 0}}]}
+                )
+                self.assertIn("unsupported method", text)
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_select_track_reaches_the_bridge(self) -> None:
+        self.call("select_track", {"track": "return:0"})
+        self.call("select_track", {"track": 1})
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                ("ableton.select_track", {"track": "return:0"}),
+                ("ableton.select_track", {"track": 1}),
+            ],
+        )
+
+    def test_transport_defaults_to_a_status_read(self) -> None:
+        self.call("transport", {})
+        self.assertEqual(
+            self.bridge.requests,
+            [("ableton.transport", {"action": "status", "record": False, "confirm": False})],
+        )
+
+    def test_transport_play_and_stop(self) -> None:
+        self.call("transport", {"action": "play", "time_beats": 32})
+        self.call("transport", {"action": "stop"})
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                (
+                    "ableton.transport",
+                    {"action": "play", "time_beats": 32.0, "record": False, "confirm": False},
+                ),
+                ("ableton.transport", {"action": "stop", "record": False, "confirm": False}),
+            ],
+        )
+
+    def test_recording_without_confirm_is_refused_and_nothing_is_sent(self) -> None:
+        text = self.call("transport", {"action": "play", "record": True})
+        self.assertIn("confirm=true", text)
+        self.assertIn("Nothing was changed", text)
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_recording_with_confirm_is_sent(self) -> None:
+        self.call("transport", {"action": "play", "record": True, "confirm": True})
+        self.assertEqual(
+            self.bridge.requests,
+            [("ableton.transport", {"action": "play", "record": True, "confirm": True})],
+        )
+
+    def test_non_boolean_record_or_confirm_never_reaches_the_bridge(self) -> None:
+        for key in ("record", "confirm"):
+            for bad in ("true", "yes", 1, "1", "on"):
+                with self.subTest(key=key, bad=bad):
+                    self.call_expecting_no_request(
+                        "transport", {"action": "play", "record": True, key: bad}
+                    )
+
+    def test_transport_rejects_bad_requests_before_the_bridge(self) -> None:
+        text = self.call("transport", {"action": "stop", "record": True, "confirm": True})
+        self.assertIn("record can only be used with action 'play'", text)
+        self.assertIn("Nothing was changed.", text)
+        text = self.call("transport", {"action": "play", "time_beats": -4})
+        self.assertIn("time_beats must be", text)
+        self.assertEqual(self.bridge.requests, [])
+        self.call_expecting_no_request("transport", {"action": "pause"})

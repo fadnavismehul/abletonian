@@ -45,6 +45,9 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `show_macro_cockpit` | none | Write a cockpit (generated this session, or saved) as a self-contained HTML page under the cockpit folder's `views/`, and open it in the browser. Display only. |
 | `set_device_parameter` | `ableton.set_device_parameter` | Set by display text (`"-3 dB"`, `"2.5 kHz"`, `"1.00"`), option or step name (`"Off"`, `"Auto"`, `"1/8"`), or raw value (`{"raw": 0.5}`). A bare number is raw unless that is ambiguous; see "How a value is read" below. The result says how the value was read (`read_as`) and may carry a `note`. |
 | `set_track_output_routing` | `ableton.set_track_output_routing` | Set Audio To / MIDI To by display name, such as `Main` or a group name. |
+| `set_track_input` | `ableton.set_track_input` | Set a regular track's input routing type by display name (`routing_type`, exact match first, then case-insensitive; a wrong name lists the choices), monitoring (`monitoring`: `"in"`, `"auto"`, `"off"` or `0`, `1`, `2`) and record arm (`arm`: a real boolean). Send at least one. Uses `Track.input_routing_type`, `available_input_routing_types`, `current_monitoring_state` (0 In, 1 Auto, 2 Off) and `arm`/`can_be_armed`. Return and main tracks are refused, and so is arming a track that cannot be armed. Every field is checked before any is written; if a later write fails, the earlier ones are put back. Returns the track, input routing and its choices, `monitoring` and `monitoring_state`, and `arm`. Transformative, one undo step, batchable. Arming a track that is not yet armed while `Song.is_playing` is true and `Song.record_mode` or `Song.session_record` is on starts recording onto it at once, so that case needs `confirm: true` (a real boolean) and otherwise changes nothing; arming when Live is stopped or not recording, or a track that is already armed, needs no confirm. Inside `apply_batch` every `arm: true` needs `confirm: true`. Not validated in Live for this change; derived from local Live handlers of 2026-12-03 (see [0.11.0](#0110-input-selection-and-transport)). |
+| `select_track` | `ableton.select_track` | Select any track (regular, return or main) with `Song.view.selected_track`, then check that Live took it. Additive: only the selection changes, it is not an undo step and not batchable. Not validated in Live for this change; derived from local Live handlers of 2026-12-03. |
+| `transport` | `ableton.transport` | `action` `"status"` (default, read-only), `"play"` (optionally from `time_beats`, 0 or more, via `Song.current_song_time`) or `"stop"` (stops playback and turns `record_mode` off). `"play"` with `record=true` turns on `Song.record_mode`, which writes into the Live Set in real time, so it needs `confirm=true`; without it nothing is sent. `record` and `time_beats` are only for `"play"`. Returns `action`, `is_playing`, `record_mode`, `time_beats` and `tempo`. Realtime, not an undo step, not batchable, not repeatable; `"status"` logs as a read. Not validated in Live for this change; derived from local Live handlers of 2026-12-03. |
 | `set_device_sidechain` | `ableton.set_device_sidechain` | Point a Compressor's sidechain input at a source by display name (`from_track`, such as `"2-32 Pad Kit Jazz"` or just `"32 Pad Kit Jazz"` when unique) and an optional `channel` (`"Post FX"`). Transformative, one undo step, batchable. Only the routing: "S/C On" is set with `set_device_parameter`. Checked in Live 12.4.16 on 2026-11-08 (issue #49); there only Compressor exposes a sidechain, not Glue Compressor or Gate. |
 | `set_clip_color` | `ableton.set_clip_color` | Color one arrangement clip (`clip`) or every clip on a track (`all: true`) with `color` (`"#RRGGBB"`), `color_index` or `match_track: true`. Transformative, one undo step, batchable. Not validated in Live. |
 | `set_clip_name` | `ableton.set_clip_name` | Rename one arrangement clip (`Clip.name`, `Track.arrangement_clips`, Live 11+). `clip` is the `list_clips` index (`0` or `"#0"`) or a unique clip name; `name` may be empty. Transformative, one undo step, batchable. Not validated in Live. |
@@ -529,6 +532,40 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
   macros. The page has no running scripts and loads nothing from the network.
 
 ## Validation log
+
+### 0.11.0 input selection and transport
+
+Remote Script 0.11.0 adds `ableton.set_track_input`, `ableton.select_track` and
+`ableton.transport`. They were first written as local handlers in a Live User
+Library copy that had drifted from this repo. The local handlers ran in Live on
+2026-12-03. This change rebuilds them through every layer (Remote Script,
+adapters, safety policy, MCP tools, tests, docs) with checks that run before
+anything is written. The rebuilt code has not been validated in Live.
+
+Live Object Model assumptions to check in Live:
+
+- `Track.current_monitoring_state` is 0 for In, 1 for Auto and 2 for Off
+  (Cycling '74 LOM docs, and the 2026-12-03 local run).
+- `Track.input_routing_type` takes one of the objects in
+  `Track.available_input_routing_types`, matched by `display_name`.
+- `Track.can_be_armed` is false for tracks that cannot record, and setting
+  `Track.arm` on them is refused. Guess: that reading it is enough to avoid the
+  error.
+- Arming a track (`Track.arm = True`) while `Song.is_playing` is true and
+  `Song.record_mode` or `Song.session_record` is on starts recording onto that
+  track immediately. This is why `set_track_input` needs `confirm: true` in that
+  state (and always in a batch for `arm: true`). Guess: `session_record` is the
+  right flag for Session recording; check both flags in Live.
+- Setting `Song.view.selected_track` takes effect at once, so reading it back in
+  the same call shows the new track.
+- `Song.record_mode` can be set before `Song.start_playing()`, and setting
+  `Song.current_song_time` while stopped moves the play position. Guess, from
+  the local handlers.
+- `Song.stop_playing()` followed by `record_mode = False` leaves Live stopped
+  with recording off.
+
+Not undo steps: `select_track` and `transport` never open a Live undo step.
+`set_track_input` is one undo step and can run inside `apply_batch`.
 
 ### Merged Remote Script 0.10.0 (not yet run in Live)
 

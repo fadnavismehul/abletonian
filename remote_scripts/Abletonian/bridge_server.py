@@ -45,7 +45,7 @@ HOST = "127.0.0.1"
 # (RFC 0004). Must match DEFAULT_BRIDGE_PORT in src/abletonian/config.py.
 PORT = 39877
 PROTOCOL_VERSION = "abletonian.bridge.v2"
-ADAPTER_VERSION = "0.10.0"
+ADAPTER_VERSION = "0.11.0"
 # The per-install key every request must carry (RFC 0004). Same path as
 # DEFAULT_BRIDGE_KEY_PATH in src/abletonian/bridge/client.py.
 KEY_PATH = os.path.join(os.path.expanduser("~"), ".abletonian", "bridge_key")
@@ -231,6 +231,9 @@ class AbletonianBridgeControlSurface(ControlSurface):
                 "create_midi_clip",
                 "get_clip_notes",
                 "write_clip_notes",
+                "set_track_input",
+                "select_track",
+                "transport",
                 "batch",
                 "undo",
                 "undo_count",

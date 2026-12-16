@@ -29,8 +29,11 @@ from abletonian.adapters.base import (
     RoutingChange,
     SidechainChange,
     TrackCreate,
+    TrackInputChange,
     TrackPropertiesChange,
     TrackQuery,
+    TrackSelect,
+    TransportRequest,
     UndoRequest,
 )
 from abletonian.adapters.remote_script import (
@@ -153,6 +156,47 @@ class WireShapeTests(unittest.TestCase):
                 ("ableton.set_track_properties", {"track": 1, "color": "#ff0000"}),
             ),
             (
+                TrackInputChange(track="Vox", routing_type="Ext. In", monitoring="off", arm=True),
+                self.adapter.set_track_input,
+                (
+                    "ableton.set_track_input",
+                    {"track": "Vox", "routing_type": "Ext. In", "monitoring": "off", "arm": True},
+                ),
+            ),
+            (
+                TrackInputChange(track=2, monitoring=1),
+                self.adapter.set_track_input,
+                ("ableton.set_track_input", {"track": 2, "monitoring": 1}),
+            ),
+            (
+                TrackInputChange(track="Vox", arm=True, confirm=True),
+                self.adapter.set_track_input,
+                ("ableton.set_track_input", {"track": "Vox", "arm": True, "confirm": True}),
+            ),
+            (
+                TrackSelect(track="return:0"),
+                self.adapter.select_track,
+                ("ableton.select_track", {"track": "return:0"}),
+            ),
+            (
+                TransportRequest(),
+                self.adapter.transport,
+                ("ableton.transport", {"action": "status", "record": False, "confirm": False}),
+            ),
+            (
+                TransportRequest(action="play", time_beats=16, record=True, confirm=True),
+                self.adapter.transport,
+                (
+                    "ableton.transport",
+                    {"action": "play", "time_beats": 16.0, "record": True, "confirm": True},
+                ),
+            ),
+            (
+                TransportRequest(action="stop"),
+                self.adapter.transport,
+                ("ableton.transport", {"action": "stop", "record": False, "confirm": False}),
+            ),
+            (
                 MixerChange(track=1, sends={"A": "-12 dB"}, mute=False),
                 self.adapter.set_mixer,
                 ("ableton.set_mixer", {"track": 1, "sends": {"A": "-12 dB"}, "mute": False}),
@@ -217,6 +261,34 @@ class WireShapeTests(unittest.TestCase):
             with self.subTest(expected=expected[0]):
                 method(change)
                 self.assertEqual(self.last(), expected)
+
+    def test_set_track_input_is_sent_inside_a_batch(self) -> None:
+        self.adapter.apply_batch(
+            Batch(
+                operations=(
+                    TrackInputChange(track="Vox", monitoring="in"),
+                    TrackInputChange(track="Bass", arm=True, confirm=True),
+                )
+            )
+        )
+        self.assertEqual(
+            self.last(),
+            (
+                "ableton.batch",
+                {
+                    "operations": [
+                        {
+                            "method": "ableton.set_track_input",
+                            "params": {"track": "Vox", "monitoring": "in"},
+                        },
+                        {
+                            "method": "ableton.set_track_input",
+                            "params": {"track": "Bass", "arm": True, "confirm": True},
+                        },
+                    ]
+                },
+            ),
+        )
 
     def test_execute_drum_rack_extraction_sends_confirm(self) -> None:
         self.adapter.execute_drum_rack_extraction()

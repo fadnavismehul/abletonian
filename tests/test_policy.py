@@ -7,8 +7,12 @@ import _bootstrap  # noqa: F401
 
 from abletonian.adapters.base import (
     AdapterRefused,
+    Batch,
     DeviceDelete,
     MixerChange,
+    TrackInputChange,
+    TrackSelect,
+    TransportRequest,
     UnsupportedOperation,
 )
 from abletonian.adapters.remote_script import RemoteScriptAdapter
@@ -46,6 +50,9 @@ TOOL_OPERATIONS = {
     "set_device_parameter": "set_device_parameter",
     "set_track_output_routing": "set_track_output_routing",
     "set_track_properties": "set_track_properties",
+    "set_track_input": "set_track_input",
+    "select_track": "select_track",
+    "transport": "transport",
     "set_device_properties": "set_device_properties",
     "set_chain_properties": "set_chain_properties",
     "set_mixer": "set_mixer",
@@ -197,6 +204,160 @@ class BatchParsingTests(unittest.TestCase):
             ]
         )
         self.assertEqual(change.params(), {"track": 0, "routing_type": "Main"})
+
+
+class InputAndTransportOperationTests(unittest.TestCase):
+    """set_track_input, select_track and transport (adapter 0.11.0)."""
+
+    def setUp(self) -> None:
+        self.bridge = Bridge()
+        self.adapter = RemoteScriptAdapter(self.bridge)
+        self.policy = SafetyPolicy(self.adapter, clock=lambda: 1.0)
+
+    def test_safety_classes_and_capabilities(self) -> None:
+        expected = {
+            "set_track_input": (SafetyClass.TRANSFORMATIVE, True),
+            "select_track": (SafetyClass.ADDITIVE, True),
+            "transport": (SafetyClass.REALTIME, False),
+        }
+        for name, (safety_class, repeatable) in expected.items():
+            with self.subTest(operation=name):
+                operation = OPERATIONS[name]
+                self.assertIs(operation.safety_class, safety_class)
+                self.assertEqual(operation.capability, name)
+                self.assertEqual(operation.repeatable, repeatable)
+
+    def test_transport_is_not_idempotent_and_can_change_things(self) -> None:
+        annotations = OPERATIONS["transport"].annotations()
+        self.assertFalse(annotations.read_only_hint)
+        self.assertFalse(annotations.idempotent_hint)
+
+    def test_set_track_input_is_batchable(self) -> None:
+        (change,) = parse_batch(
+            [
+                {
+                    "method": "ableton.set_track_input",
+                    "params": {
+                        "track": "Vox",
+                        "monitoring": "off",
+                        "arm": True,
+                        "routing_type": None,
+                    },
+                }
+            ]
+        )
+        self.assertIsInstance(change, TrackInputChange)
+        self.assertEqual(change.params(), {"track": "Vox", "monitoring": "off", "arm": True})
+
+    def test_batch_confirm_requires_confirm_for_every_arm_true(self) -> None:
+        from abletonian.policy import _batch_confirm
+
+        def batch_of(*params: dict) -> Batch:
+            return Batch(operations=tuple(TrackInputChange(**p) for p in params))
+
+        refused = _batch_confirm(batch_of({"track": 0, "monitoring": 0}, {"track": 1, "arm": True}))
+        self.assertEqual(
+            refused,
+            'operation 1 (ableton.set_track_input) with "arm": true needs "confirm": true '
+            "inside a batch; nothing was changed",
+        )
+        self.assertIsNotNone(_batch_confirm(batch_of({"track": 1, "arm": True, "confirm": False})))
+        for allowed in (
+            {"track": 1, "arm": True, "confirm": True},
+            {"track": 1, "arm": False},
+            {"track": 1, "monitoring": "off"},
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertIsNone(_batch_confirm(batch_of(allowed)))
+
+    def test_unconfirmed_arm_in_batch_sends_nothing(self) -> None:
+        bridge = Bridge()
+        text = call_tool(
+            bridge,
+            "apply_batch",
+            {
+                "operations": [
+                    {"method": "ableton.set_mixer", "params": {"track": 0, "mute": True}},
+                    {"method": "ableton.set_track_input", "params": {"track": 0, "arm": True}},
+                ]
+            },
+        )
+        self.assertIn('operation 1 (ableton.set_track_input) with "arm": true needs', text)
+        self.assertEqual(bridge.calls, [])
+
+    def test_confirmed_arm_in_batch_is_sent_with_confirm(self) -> None:
+        bridge = Bridge()
+        call_tool(
+            bridge,
+            "apply_batch",
+            {
+                "operations": [
+                    {
+                        "method": "ableton.set_track_input",
+                        "params": {"track": 0, "arm": True, "confirm": True},
+                    },
+                ]
+            },
+        )
+        batches = [params for method, params in bridge.calls if method == "ableton.batch"]
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(
+            batches[0]["operations"],
+            [
+                {
+                    "method": "ableton.set_track_input",
+                    "params": {"track": 0, "arm": True, "confirm": True},
+                }
+            ],
+        )
+
+    def test_select_track_and_transport_are_not_batchable(self) -> None:
+        for method in ("ableton.select_track", "ableton.transport"):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "unsupported"):
+                parse_batch([{"method": method, "params": {"track": 0}}])
+
+    def test_record_without_confirm_is_refused_before_sending(self) -> None:
+        request = TransportRequest(action="play", record=True)
+        with self.assertRaisesRegex(PolicyRefused, "real time.*Nothing was changed"):
+            self.policy.run("transport", request, lambda: self.adapter.transport(request))
+        self.assertEqual(self.bridge.calls, [])
+        self.assertEqual(self.policy.log[-1].outcome, "refused_by_policy")
+        self.assertIs(self.policy.log[-1].safety_class, SafetyClass.REALTIME)
+
+    def test_record_with_confirm_is_sent(self) -> None:
+        request = TransportRequest(action="play", record=True, confirm=True, time_beats=8)
+        self.policy.run("transport", request, lambda: self.adapter.transport(request))
+        self.assertEqual(
+            self.bridge.calls,
+            [
+                (
+                    "ableton.transport",
+                    {"action": "play", "record": True, "confirm": True, "time_beats": 8.0},
+                )
+            ],
+        )
+        self.assertIs(self.policy.log[-1].safety_class, SafetyClass.REALTIME)
+
+    def test_plain_play_and_stop_need_no_confirm(self) -> None:
+        for action in ("play", "stop"):
+            with self.subTest(action=action):
+                request = TransportRequest(action=action)
+                self.policy.run("transport", request, lambda r=request: self.adapter.transport(r))
+                self.assertEqual(self.policy.log[-1].outcome, "ok")
+
+    def test_status_logs_as_read_only(self) -> None:
+        request = TransportRequest()
+        self.policy.run("transport", request, lambda: self.adapter.transport(request))
+        self.assertIs(self.policy.log[-1].safety_class, SafetyClass.READ_ONLY)
+
+    def test_missing_capability_is_refused_before_sending(self) -> None:
+        self.bridge.results["daw.health"] = HEALTH
+        self.adapter.health()
+        self.bridge.calls.clear()
+        request = TrackSelect(track=0)
+        with self.assertRaises(UnsupportedOperation):
+            self.policy.run("select_track", request, lambda: self.adapter.select_track(request))
+        self.assertEqual(self.bridge.calls, [])
 
 
 class RenameOperationTests(unittest.TestCase):
