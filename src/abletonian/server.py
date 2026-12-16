@@ -985,8 +985,11 @@ def build_mcp(
         params use the same names as the matching tools. The batch stops at the
         first failure and reports what completed.
 
-        With atomic true (default) the whole batch is one Live undo step. With
-        atomic false each operation is its own undo step, so the user can undo
+        With atomic true (default) the whole batch is one Live undo step, or two
+        when it mixes parameter value changes (set_device_parameter, set_mixer,
+        insert_device with parameters) with other changes, because Live keeps
+        parameter changes as a separate step; the result's undo_steps says
+        "one" or "two". With atomic false each operation is its own undo step, so the user can undo
         them one at a time (undo_last_change with a count).
         """
 
@@ -1002,7 +1005,8 @@ def build_mcp(
 
         With Remote Script 0.5.0 or later, each tool call that changes the Set
         is meant to be one undo step, and so is a whole apply_batch unless it
-        ran with atomic false. That is not exact: Live may split a call (an
+        ran with atomic false or mixed parameter changes with other changes
+        (two steps). That is not exact: Live may split a call (an
         insert_device with parameters can become two steps), a failed call
         that was put back may still leave a step, and the musician's own edits
         in Live share the same history. Live labels every step "Custom

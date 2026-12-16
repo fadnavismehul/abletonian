@@ -38,8 +38,8 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `get_device` | `ableton.get_device` | One device, by the same index, name or path the write tools take, with its parameters (raw value, display text, min/max, options, original name). `parameters` keeps only those whose name or original name contains it (case-insensitive; Utility's `Gain` alias works), or any of a list. A rack's chains are listed by name and device count only. Use it to read one value instead of a whole `list_devices` dump. A device with more than 40 parameters (Operator has about 250; its full form was 60,784 characters and the MCP client refused it) is returned in a short form when no `parameters` filter is given: each parameter has only `index`, `name`, `value` and `display`, with `"parameters_compact": true` and a `note` to pass `parameters` for ranges and options. With a filter, or with 40 parameters or fewer, nothing changes. Read-only. Short form checked in Live 12.4.17 on 2026-12-15. |
 | `list_clips` | `ableton.list_clips` | A track's Arrangement View clips (`Track.arrangement_clips`, Live 11+): index, name, start/end/length in beats, start/end as `bar.beat.sixteenth` from the song's time signature, audio or MIDI, muted, and for audio clips `gain` (0..1) and `gain_display`. Read-only. Session View clips are not listed. Checked in Live 12.4.16 on 2026-11-08 (issue #50). |
 | `read_levels` | `ableton.read_levels` | Realtime read (issue #45): sample track output meters for `seconds` (0.5 to 10, default 4) while Live plays, for up to 16 tracks (`tracks`, default every regular track; `include_returns`, `include_main`). Per track: `peak`, `rms_of_samples`, `hold_peak`, left/right peaks, `sample_count`. Meter positions 0..1, not dBFS. Never starts or stops the transport; refuses with `transport_stopped` when Live is not playing. See [Reading levels](#reading-levels). |
-| `level_match_device` | none (server-side: `get_device`, `read_levels`, `set_device_parameter`) | Gain-match an audio effect (Compressor, Glue Compressor, Saturator, Utility, or any device with a continuous `Output`/`Gain` and `Device On`) while Live plays a loop: measures active RMS, temporarily turns `Device On` Off to measure bypassed RMS (always restoring `Device On`, even on failure), skips adjustment if within 0.05 dB, or adjusts `Output`/`Gain` by the meter delta in dB (issue #60). Note: meters are Live 0..1 positions, not calibrated dBFS. Transformative, repeatable. Unit-tested with fakes only; not yet validated on audio in Live. |
-| `set_threshold_for_gain_reduction` | none (server-side: `get_device`, `read_levels`, `set_device_parameter`) | Tune a compressor's `Threshold` until playback meter reduction matches `target_db` within `tolerance_db` (default 0.5 dB) over at most `max_steps` (1..12, default 6). Samples a bypassed baseline first (always restoring `Device On`), then binary-searches `Threshold` and restores the original `Threshold` on any mid-search error (issue #60). Note: meter-position reduction is approximate, not the compressor's internal GR meter. Transformative, repeatable. Unit-tested with fakes only; not yet validated on audio in Live. |
+| `level_match_device` | none (server-side: `get_device`, `read_levels`, `set_device_parameter`) | Gain-match an audio effect (Compressor, Glue Compressor, Saturator, Utility, or any device with a continuous `Output`/`Gain` and `Device On`) while Live plays a loop: measures active RMS, temporarily turns `Device On` Off to measure bypassed RMS (always restoring `Device On`, even on failure), skips adjustment if within 0.05 dB, or adjusts `Output`/`Gain` by the meter delta in dB (issue #60). Note: meters are Live 0..1 positions, not calibrated dBFS. Transformative, repeatable. Unit-tested with fakes; validated on audio in Live 12.4.17 on 2026-12-16 (a Compressor on `1-C78 Core Kit` moved Output 0.00 to 0.34 dB for a 0.341 dB delta, `Device On` restored). |
+| `set_threshold_for_gain_reduction` | none (server-side: `get_device`, `read_levels`, `set_device_parameter`) | Tune a compressor's `Threshold` until playback meter reduction matches `target_db` within `tolerance_db` (default 0.5 dB) over at most `max_steps` (1..12, default 6). Samples a bypassed baseline first (always restoring `Device On`), then binary-searches `Threshold` and restores the original `Threshold` on any mid-search error (issue #60). Note: meter-position reduction is approximate, not the compressor's internal GR meter. Transformative, repeatable. Unit-tested with fakes; validated on audio in Live 12.4.17 on 2026-12-16: a 3.0 dB target stepped Threshold through -14.0, -28.8, -44.6, -54.9 and -60.7 dB and measured 2.47 dB at step 5, inside the 0.6 dB tolerance, with `Device On` restored. |
 | `generate_macro_cockpit` | `ableton.get_selected_rack_macros` | Read the selected Rack's macros (read-only) and return a grouped Macro Cockpit spec plus a text summary. See [RFC 0002](../rfcs/0002-selected-rack-macro-cockpit.md). |
 | `save_macro_cockpit` | none | Save a cockpit generated in this session as a JSON file, so it can be reopened. Cockpits are temporary until saved. |
 | `list_saved_macro_cockpits` | none | List saved cockpits. |
@@ -334,7 +334,11 @@ Checked in Live 12.4.16 on 2026-11-03 (issue #26, validation log below):
   `insert_device` with `parameters` is two steps, and so is an `apply_batch`
   that mixes parameter changes (volume, pan, sends, device parameters) with
   other changes (renames, inserts, deletes, new returns). A batch of only one
-  kind is one step.
+  kind is one step. The batch result reports this in `undo_steps`: `"one"`,
+  `"two"` (an atomic batch that mixes both kinds), `"per_operation"` or
+  `"none"`. Seen again in Live 12.4.17 on 2026-12-16: an atomic batch of
+  `insert_device` Utility on `3-Audio` plus `set_device_parameter` Output
+  -3 dB needed two Undos while reporting `"one"`; fixed to report `"two"`.
 - Live merges parameter changes made in the same main-thread callback into
   one step, even across separate begin/end pairs. With adapter 0.5.0 an
   `apply_batch` with `atomic=false` of three volume changes was one step.
@@ -535,6 +539,16 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
   macros. The page has no running scripts and loads nothing from the network.
 
 ## Validation log
+
+### 2026-12-16 (queue dispatch and meter mixing), Live 12.4.17 Suite, macOS
+
+Adapter 0.12.0 loaded (`daw.health`: `adapter_version` 0.12.0, Live 12.4.17, `set_rack_macro_value` listed). Set: `testing/First Light Project/First Light.als`, every change undone and nothing saved; track 0 ended with only `C78 Core Kit` and no clips.
+
+- **Queue dispatch (issue #9):** Round trips through the bridge, measured from a client script: `daw.health` 669 ms, `list_tracks` 820 ms, `list_devices` on track 0 619 ms, an atomic batch 603 ms, `undo` 840 ms, all with the transport stopped. With the transport playing, `transport status` took 525 ms and `list_tracks` 819 ms, so playback does not slow the queue. Every request was answered and none timed out. The roughly 600 to 840 ms floor is the main-thread drain interval, not the work done.
+- **Atomic batch and undo:** A batch of `insert_device` Utility plus `set_device_parameter` Output -3 dB on `3-Audio` reported `grouped_undo: true` and `undo_steps: "one"`, but one Undo left the Utility in place and a second removed it. This is Live keeping the parameter change (`Change "Output"`) apart from the insert inside one begin/end pair, as seen on 12.4.16 on 2026-11-03. Found, fixed: the summary said "one"; it now says `"two"` for an atomic batch that mixes parameter changes with other changes. Not a grouping bug. The new summary logic is not validated in Live. Unverified guess: `set_mixer` mute and solo are counted as parameter changes, but they are Track properties and Live may group them with other changes.
+- **`level_match_device` (issue #60):** A 64 beat drum clip (1024 notes) on `1-C78 Core Kit` and a Compressor (Ratio 4.00 : 1, Threshold -24.0 dB, Makeup Off) played from beat 0. `on_rms` 0.6947, `off_rms` 0.7225, `delta_db` 0.341, Output moved 0.00 dB to 0.34 dB, `Device On` restored. Pass.
+- **`set_threshold_for_gain_reduction` (issue #60):** Target 3.0 dB, tolerance 0.6, `max_steps` 5, `baseline_rms` 0.7285. Steps: -14.0 dB (0.097 dB), -28.8 dB (0.266), -44.6 dB (1.048), -54.9 dB (1.629), -60.7 dB (2.473). Reduction rose as the threshold fell. The search met the 0.6 dB tolerance at step 5 (also the step limit) with 2.47 dB against a 3.0 dB target (gap 0.527 dB), and reported `within_tolerance` true. `Device On` restored. Pass.
+- **Cleanup:** Transport stopped, edits undone, `list_devices` on track 0 showed only `C78 Core Kit`, `list_clips` showed none, and `git diff -- testing/` was empty.
 
 ### 2026-12-16, Live 12.4.17 Suite, macOS
 
@@ -931,7 +945,8 @@ be enabled in Live at the same time.
   `schedule_message` pump that reschedules itself from the main thread every
   tick. Delayed work (the `atomic=false` batch) is handed to `schedule_message`
   by the drain, so it is called from the main thread only. The start and run
-  timeouts are unchanged. Not validated in Live. It assumes `update_display`
-  and `schedule_message` callbacks both run on the main thread; check that in
-  a Live run and record it in the validation log. A host without the queue or
+  timeouts are unchanged. Validated in Live 12.4.17 on 2026-12-16 (adapter 0.12.0): requests were
+  answered and none timed out, with the transport stopped and playing, at
+  about 600 to 840 ms a round trip. Live gives no thread API to confirm the
+  main-thread assumption directly; the absence of failures is the evidence. A host without the queue or
   without `schedule_message` still falls back to the old direct path.

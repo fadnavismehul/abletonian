@@ -717,6 +717,64 @@ class UndoStepTests(unittest.TestCase):
         self.assertEqual(result["undo_steps"], "one")
         self.assertEqual(self.song.undo_steps, ["begin", "end"])
 
+    def test_batch_mixing_parameter_and_other_changes_reports_two_steps(self):
+        # Live 12.4.17, 2026-12-16: insert_device plus set_device_parameter
+        # in one atomic batch needed two Undos.
+        result = self.call(
+            "ableton.batch",
+            operations=[
+                {
+                    "method": "ableton.insert_device",
+                    "params": {"track": 0, "device_name": "Utility"},
+                },
+                {"method": "ableton.set_mixer", "params": {"track": 0, "volume": 0.5}},
+            ],
+        )
+
+        self.assertEqual(result["undo_steps"], "two")
+
+    def test_batch_of_only_parameter_changes_reports_one_step(self):
+        result = self.call(
+            "ableton.batch",
+            operations=[
+                {"method": "ableton.set_mixer", "params": {"track": 0, "volume": 0.5}},
+                {"method": "ableton.set_mixer", "params": {"track": 1, "volume": 0.4}},
+            ],
+        )
+
+        self.assertEqual(result["undo_steps"], "one")
+
+    def test_batch_of_only_other_changes_reports_one_step(self):
+        result = self.call(
+            "ableton.batch",
+            operations=[
+                {
+                    "method": "ableton.insert_device",
+                    "params": {"track": 0, "device_name": "Utility"},
+                },
+                {"method": "ableton.set_track_properties", "params": {"track": 0, "name": "X"}},
+            ],
+        )
+
+        self.assertEqual(result["undo_steps"], "one")
+
+    def test_batch_of_insert_device_with_parameters_reports_two_steps(self):
+        result = self.call(
+            "ableton.batch",
+            operations=[
+                {
+                    "method": "ableton.insert_device",
+                    "params": {
+                        "track": 0,
+                        "device_name": "Utility",
+                        "parameters": {"Gain": -3},
+                    },
+                },
+            ],
+        )
+
+        self.assertEqual(result["undo_steps"], "two")
+
     def test_non_atomic_batch_is_one_step_per_operation(self):
         result = self.call(
             "ableton.batch",
