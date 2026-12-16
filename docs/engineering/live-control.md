@@ -880,6 +880,16 @@ be enabled in Live at the same time.
 
 ## Known follow-ups
 
-- `schedule_message` is called from the bridge thread, as in ableton-mcp and
-  LiveMCP. It worked in testing, but Live does not document it as
-  thread-safe. A safer design is a `queue.Queue` drained on the main thread.
+- `schedule_message` used to be called from the bridge thread, as in
+  ableton-mcp and LiveMCP. It worked in testing, but Live does not document it
+  as thread-safe. Adapter 0.11.1 (issue #9) replaces that with a
+  `queue.Queue`: the socket thread only puts `(delay, callback)` on it, and
+  Live's main thread drains it from `ControlSurface.update_display` (which
+  Live calls on the main thread about every 100 ms) and from a
+  `schedule_message` pump that reschedules itself from the main thread every
+  tick. Delayed work (the `atomic=false` batch) is handed to `schedule_message`
+  by the drain, so it is called from the main thread only. The start and run
+  timeouts are unchanged. Not validated in Live. It assumes `update_display`
+  and `schedule_message` callbacks both run on the main thread; check that in
+  a Live run and record it in the validation log. A host without the queue or
+  without `schedule_message` still falls back to the old direct path.
