@@ -2581,7 +2581,60 @@ def value_for_display(parameter, text):
     index = _match_step(text, [(None, shown) for _raw, shown in samples])
     if index is not None:
         return samples[index][0]
+    if target is not None and None in (low_number, high_number):
+        # Plugin knobs often show "Off" at the minimum and numbers above it
+        # (issue #16). Search only the part of the range that shows numbers.
+        span = _numeric_span(parameter, samples)
+        if span is not None:
+            return _search_display(
+                parameter, _display, span[0], span[1], target, text, bounds=(low, high)
+            )
     raise _no_display_match(parameter, text, target, samples, low, high)
+
+
+NUMERIC_EDGE_STEPS = 40
+
+
+def _numeric_span(parameter, samples):
+    """``(low, high)`` raw values bounding the part of the range whose display
+    reads as a number, or None when fewer than two distinct numbers show.
+
+    ``samples`` comes from ``_sample_displays``. An end that shows text ("Off")
+    is narrowed by bisecting between the last text sample and the first number
+    sample, assuming the display switches to numbers once. Reads
+    ``str_for_value`` only.
+    """
+
+    numeric = [
+        index
+        for index, (_raw, shown) in enumerate(samples)
+        if parse_display_number(shown) is not None
+    ]
+    if len(numeric) < 2:
+        return None
+    first, last = numeric[0], numeric[-1]
+    num_low, num_high = samples[first][0], samples[last][0]
+    if first > 0:
+        text_raw = samples[first - 1][0]
+        for _ in range(NUMERIC_EDGE_STEPS):
+            middle = (text_raw + num_low) / 2.0
+            if parse_display_number(_display(parameter, middle)) is None:
+                text_raw = middle
+            else:
+                num_low = middle
+    if last < len(samples) - 1:
+        text_raw = samples[last + 1][0]
+        for _ in range(NUMERIC_EDGE_STEPS):
+            middle = (num_high + text_raw) / 2.0
+            if parse_display_number(_display(parameter, middle)) is None:
+                text_raw = middle
+            else:
+                num_high = middle
+    low_number = parse_display_number(_display(parameter, num_low))
+    high_number = parse_display_number(_display(parameter, num_high))
+    if low_number is None or high_number is None or low_number == high_number:
+        return None
+    return num_low, num_high
 
 
 def _no_display_match(parameter, text, target, samples, low, high):
@@ -2598,8 +2651,10 @@ def _no_display_match(parameter, text, target, samples, low, high):
             RAW_VALUE_HINT,
         )
     return InvalidValue(
-        f"{lead}no value of '{name}' shows '{text}'. Across raw {low} to {high} it shows: "
-        f"{_list_texts(seen)}. Send one of those, or a raw value between {low} and {high}.",
+        f"{lead}no value of '{name}' shows '{text}'. Its range is "
+        f"'{_display(parameter, low)}' to '{_display(parameter, high)}'. Across raw "
+        f"{low} to {high} it shows: {_list_texts(seen)}. Send one of those, or a raw "
+        f"value between {low} and {high}.",
         RAW_VALUE_HINT,
     )
 
@@ -2687,7 +2742,10 @@ def _match_step_number(text, steps):
     return None
 
 
-_PLAIN = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+))\s*([a-z%]*)\s*$", re.IGNORECASE)
+_PLAIN = re.compile(
+    r"^\s*([-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+\.?\d*|\.\d+))\s*([a-z%]*)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _plain_number(text):
@@ -2697,7 +2755,7 @@ def _plain_number(text):
     match = _PLAIN.match(str(text))
     if not match:
         return None
-    digits = match.group(1)
+    digits = match.group(1).replace(",", "")
     decimals = len(digits.split(".")[1]) if "." in digits else 0
     return float(digits), decimals, match.group(2).lower()
 
@@ -2760,21 +2818,24 @@ def _list_texts(texts):
     return f"{head}, ... {texts[-1]} ({len(texts)} in all)"
 
 
-def _search_display(parameter, reader, low, high, target, text):
+def _search_display(parameter, reader, low, high, target, text, bounds=None):
     """Bisect for the raw value whose number display is ``target``.
 
-    The caller has checked that both ends show distinct numbers.
+    The caller has checked that both ends show distinct numbers. ``bounds`` is
+    the parameter's full ``(min, max)`` when ``low`` and ``high`` are only the
+    part of it that shows numbers; errors name the display at the full ends.
     """
 
     def number(value):
         return parse_display_number(reader(parameter, value))
 
+    full_low, full_high = bounds if bounds is not None else (low, high)
     low_number, high_number = number(low), number(high)
     rising = high_number >= low_number
     bottom, top = (low_number, high_number) if rising else (high_number, low_number)
     if target <= bottom or target >= top:
         edge = (low if rising else high) if target <= bottom else (high if rising else low)
-        _check_display_match(parameter, reader, edge, target, text, low, high)
+        _check_display_match(parameter, reader, edge, target, text, full_low, full_high)
         return edge
     # Displays are rounded, so many raw values show the same number. Find the
     # span of raw values that display the target and aim for its middle.
@@ -2786,7 +2847,7 @@ def _search_display(parameter, reader, low, high, target, text):
         result = start
     if bool(_get(parameter, "is_quantized", False)):
         result = float(round(result))
-    _check_display_match(parameter, reader, result, target, text, low, high)
+    _check_display_match(parameter, reader, result, target, text, full_low, full_high)
     return result
 
 
@@ -2830,7 +2891,7 @@ def _clamp_note(what, text, shown_text, raw, low, high):
 def _display_resolution(text):
     """Half the last digit of the number in ``text``, in base units."""
 
-    digits = re.search(r"\d*\.\d+|\d+", text)
+    digits = re.search(r"[\d,]*\.\d+|\d+", text)
     decimals = len(digits.group(0).split(".")[1]) if digits and "." in digits.group(0) else 0
     unit = _NUMBER.search(text.strip())
     scale = _UNIT_SCALE.get((unit.group(2) or "").lower(), 1.0) if unit else 1.0
@@ -2856,10 +2917,25 @@ def _first_raw_where(number, low, high, rising, predicate, steps=60):
     return high if rising else low
 
 
-_NUMBER = re.compile(r"(-?inf|[-+]?\d*\.?\d+)\s*(khz|hz|ms|s|k)?(?![a-z])", re.IGNORECASE)
+# A number is plain ("400", ".5"), or has thousands separators ("1,200",
+# "20,000.5"; groups of exactly three digits). The unit may follow with no
+# space ("1.5kHz"). Plugins spell time as "msec" and "sec" (issue #16).
+_NUMBER = re.compile(
+    r"(-?inf|[-+]?(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d*\.?\d+))"
+    r"\s*(khz|hz|msec|ms|sec|s|k)?(?![a-z])",
+    re.IGNORECASE,
+)
 # Scale to a base unit so displays that switch unit ("850 ms" to "1.00 s",
 # "999 Hz" to "1.00 kHz") still compare in order.
-_UNIT_SCALE = {"k": 1000.0, "khz": 1000.0, "hz": 1.0, "ms": 0.001, "s": 1.0}
+_UNIT_SCALE = {
+    "k": 1000.0,
+    "khz": 1000.0,
+    "hz": 1.0,
+    "ms": 0.001,
+    "msec": 0.001,
+    "s": 1.0,
+    "sec": 1.0,
+}
 _PAN = re.compile(r"^\s*(\d*\.?\d+)\s*([LR])\s*$", re.IGNORECASE)
 
 
@@ -2876,7 +2952,7 @@ def parse_display_number(text):
     match = _NUMBER.search(text)
     if not match:
         return None
-    raw = match.group(1).lower()
+    raw = match.group(1).lower().replace(",", "")
     if raw == "-inf":
         return -math.inf
     if raw == "inf":
