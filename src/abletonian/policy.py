@@ -67,6 +67,8 @@ class Operation:
     # False for a realtime read (read_levels): it takes time and depends on
     # playback, but changes neither the Set nor the transport.
     changes_state: bool = True
+    # True for server-side workflows composed from other adapter operations.
+    composite: bool = False
 
     def annotations(self) -> ToolAnnotations:
         read_only = self.safety_class is SafetyClass.READ_ONLY or not self.changes_state
@@ -234,6 +236,20 @@ _OPERATIONS = (
         SafetyClass.ADDITIVE,
         "reload_remote_script",
         repeatable=True,
+    ),
+    Operation(
+        "level_match_device",
+        SafetyClass.TRANSFORMATIVE,
+        "read_levels",
+        repeatable=True,
+        composite=True,
+    ),
+    Operation(
+        "set_threshold_for_gain_reduction",
+        SafetyClass.TRANSFORMATIVE,
+        "read_levels",
+        repeatable=True,
+        composite=True,
     ),
 )
 
