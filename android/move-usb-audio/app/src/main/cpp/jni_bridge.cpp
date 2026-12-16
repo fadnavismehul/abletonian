@@ -105,15 +105,32 @@ JNIEXPORT jlongArray JNICALL JNI_FN(nativeStats)(JNIEnv* env, jobject) {
 }
 
 JNIEXPORT jint JNICALL JNI_FN(nativeWriteShorts)(JNIEnv* env, jobject, jshortArray data, jint frames) {
+    if (!data || frames < 0) return 0;
+    // Widen before multiplying so a huge frame count cannot overflow.
+    const jsize length = env->GetArrayLength(data);
+    if (static_cast<int64_t>(length) < static_cast<int64_t>(frames) * 2) {
+        LOGW("nativeWriteShorts: array of %d shorts is too small for %d frames", length, frames);
+        return 0;
+    }
     jshort* p = env->GetShortArrayElements(data, nullptr);
+    if (!p) return 0;  // out of memory; a Java exception is pending
     const int n = streamer().write(reinterpret_cast<const int16_t*>(p), frames);
     env->ReleaseShortArrayElements(data, p, JNI_ABORT);
     return n;
 }
 
 JNIEXPORT jint JNICALL JNI_FN(nativeWriteDirect)(JNIEnv* env, jobject, jobject buffer, jint frames) {
+    if (!buffer || frames < 0) return 0;
     auto* p = static_cast<const int16_t*>(env->GetDirectBufferAddress(buffer));
     if (!p) return 0;
+    // GetDirectBufferCapacity is in bytes for a ByteBuffer; -1 means not a direct buffer.
+    const jlong capacityBytes = env->GetDirectBufferCapacity(buffer);
+    const int64_t neededBytes = static_cast<int64_t>(frames) * 2 * static_cast<int64_t>(sizeof(int16_t));
+    if (capacityBytes < 0 || capacityBytes < neededBytes) {
+        LOGW("nativeWriteDirect: buffer of %lld bytes is too small for %d frames",
+             static_cast<long long>(capacityBytes), frames);
+        return 0;
+    }
     return streamer().write(p, frames);
 }
 

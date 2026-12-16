@@ -6,9 +6,11 @@
 // produces, because Move probably uses that gadget. That is a GUESS, not
 // something read from a real Move. The app logs Move's real descriptors to
 // logcat; once captured, add them here as a fixture.
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "../app/src/main/cpp/audio_buffer.h"
@@ -452,6 +454,129 @@ static void testFeedbackTracker() {
     CHECK(fb.framesPerPacket(700) == 48.0);
 }
 
+// Regression for the ring reset/resize race: Java producer threads call
+// MoveStreamer::write() while setLatencyProfile(), start() and stop() clear or
+// resize the ring and reset the DSP state. This mirrors those paths with the
+// same pieces MoveStreamer uses (StereoRing, WriterGate, GainAndMeterProcessor).
+// The main thread plays the resetter and the consumer, as it does in the app,
+// where the event thread is stopped before a reset. Run it under
+// SANITIZE=thread ./host-tests/run.sh to check for data races.
+static void testConcurrentResetsAndWrites() {
+    using moveaudio::StereoRing;
+    using moveaudio::WriterGate;
+    constexpr uint32_t kCaps[] = {4096, 8192, 16384};
+    StereoRing ring(8192, 16384);  // allocated once at the largest profile
+    WriterGate gate;
+    moveaudio::GainAndMeterProcessor dsp;
+    dsp.setGainLinear(1.0f);
+    dsp.setMono(false);
+    dsp.reset();
+    CHECK(ring.maxCapacity() == 16384);
+
+    std::atomic<bool> stopWriter{false};
+    std::atomic<long> accepted{0};     // frames the ring took
+    std::atomic<long> dropped{0};      // write() calls the gate turned away
+    std::atomic<long> overCount{0};    // a write reported more frames than requested
+    std::atomic<long> calls{0};
+
+    // Same shape as MoveStreamer::write(): gate, 256 frame chunks, DSP, ring.
+    std::thread writer([&] {
+        constexpr int kChunk = 256;
+        int16_t in[kChunk * 2];
+        int16_t processed[kChunk * 2];
+        uint32_t seq = 0;
+        while (!stopWriter.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < kChunk; ++i) {
+                // Right is the bitwise inverse of left, so a torn frame is detectable.
+                const int16_t l = static_cast<int16_t>(seq++ & 0xFFFF);
+                in[2 * i] = l;
+                in[2 * i + 1] = static_cast<int16_t>(~l);
+            }
+            calls.fetch_add(1, std::memory_order_relaxed);
+            if (!gate.enter()) {
+                dropped.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+                continue;
+            }
+            dsp.process(in, processed, kChunk);
+            const int n = static_cast<int>(ring.write(processed, kChunk));
+            gate.leave();
+            if (n < 0 || n > kChunk) overCount.fetch_add(1, std::memory_order_relaxed);
+            accepted.fetch_add(n, std::memory_order_relaxed);
+            if (n < kChunk) std::this_thread::yield();  // ring full; let the consumer catch up
+        }
+    });
+
+    long tornFrames = 0;
+    long overCapacity = 0;
+    long badAfterReset = 0;
+    long drained = 0;
+    int16_t out[512 * 2];
+    for (int iter = 0; iter < 3000; ++iter) {
+        const uint32_t cap = kCaps[iter % 3];
+        switch (iter % 3) {
+            case 0: {  // setLatencyProfile() while stopped: resize and clear
+                WriterGate::Quiesce q(gate);
+                ring.reset(cap);
+                dsp.reset();
+                CHECK(ring.fill() == 0);
+                if (ring.capacity() != cap || ring.fill() != 0) ++badAfterReset;
+                break;
+            }
+            case 1: {  // start(): clear and reset DSP
+                WriterGate::Quiesce q(gate);
+                ring.reset(cap);
+                dsp.reset();
+                if (ring.fill() != 0) ++badAfterReset;
+                break;
+            }
+            default: {  // stop(): clear only
+                WriterGate::Quiesce q(gate);
+                ring.clear();
+                dsp.reset();
+                if (ring.fill() != 0) ++badAfterReset;
+                break;
+            }
+        }
+        // Consume what the producer wrote since the reset, as the event thread would.
+        for (int pass = 0; pass < 4; ++pass) {
+            if (ring.fill() > ring.capacity()) ++overCapacity;
+            const uint32_t n = ring.read(out, 512);
+            drained += n;
+            for (uint32_t i = 0; i < n; ++i)
+                if (out[2 * i + 1] != static_cast<int16_t>(~out[2 * i])) ++tornFrames;
+            if (n == 0) std::this_thread::yield();
+        }
+    }
+    stopWriter.store(true);
+    writer.join();
+
+    CHECK(badAfterReset == 0);
+    CHECK(overCapacity == 0);
+    CHECK(tornFrames == 0);
+    CHECK(overCount.load() == 0);
+    CHECK(calls.load() > 0 && accepted.load() > 0 && drained > 0);
+    // After the writer is gone the ring must still honour its capacity.
+    CHECK(ring.fill() <= ring.capacity());
+    CHECK(ring.capacity() == 4096 || ring.capacity() == 8192 || ring.capacity() == 16384);
+    std::printf("  concurrent resets: %ld writes accepted, %ld calls gated, %ld frames drained\n",
+                accepted.load(), dropped.load(), drained);
+}
+
+static void testRingCapacityIsFixed() {
+    moveaudio::StereoRing ring(4096, 16384);
+    CHECK(ring.capacity() == 4096 && ring.maxCapacity() == 16384);
+    ring.reset(16384);
+    CHECK(ring.capacity() == 16384);
+    ring.reset(1u << 20);  // above the allocation: clamped, never grown
+    CHECK(ring.capacity() == 16384 && ring.maxCapacity() == 16384);
+    ring.reset(8192);
+    CHECK(ring.capacity() == 8192 && ring.fill() == 0);
+    int16_t in[2 * 9000] = {};
+    CHECK(ring.write(in, 9000) == 8192);  // never accepts more than the capacity
+    CHECK(moveaudio::maxRingCapacityFrames() == 16384);
+}
+
 static void testDiagLog() {
     auto& log = moveaudio::DiagLog::instance();
     log.clear();
@@ -478,6 +603,8 @@ int main() {
     testLatencyProfiles();
     testGainMonoAndMeter();
     testDriftResamplerConvergence();
+    testRingCapacityIsFixed();
+    testConcurrentResetsAndWrites();
     testFeedbackTracker();
     testDiagLog();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

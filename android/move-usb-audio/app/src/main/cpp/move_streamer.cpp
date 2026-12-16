@@ -69,7 +69,7 @@ void formatHexStack(const uint8_t* data, int len, char* dst, size_t dstSize) {
 
 MoveStreamer::MoveStreamer()
     : latencyCfg_(latencyConfigFor(LatencyProfile::Normal)),
-      ring_(latencyCfg_.ringCapacityFrames) {}
+      ring_(latencyCfg_.ringCapacityFrames, maxRingCapacityFrames()) {}
 
 MoveStreamer::~MoveStreamer() { close(); }
 
@@ -100,6 +100,7 @@ void MoveStreamer::setLatencyProfile(LatencyProfile profile) {
     const uint32_t target = latencyCfg_.targetFillFrames(rate_);
     targetFillFrames_.store(target, std::memory_order_relaxed);
     if (!running_.load()) {
+        WriterGate::Quiesce quiesce(writerGate_);
         ring_.reset(latencyCfg_.ringCapacityFrames);
     }
     LOGI("latency profile set to %s (ring=%u frames, target=%u ms / %u frames, transfers=%d)",
@@ -357,7 +358,10 @@ bool MoveStreamer::open(int fd) {
     scratch_.assign(static_cast<size_t>(maxFramesPerPacket_) * 2, 0);
 
     targetFillFrames_.store(latencyCfg_.targetFillFrames(rate_), std::memory_order_relaxed);
-    ring_.reset(latencyCfg_.ringCapacityFrames);
+    {
+        WriterGate::Quiesce quiesce(writerGate_);
+        ring_.reset(latencyCfg_.ringCapacityFrames);
+    }
 
     char buf[896];
     std::snprintf(buf, sizeof buf,
@@ -548,8 +552,11 @@ bool MoveStreamer::start() {
 
     const uint32_t target = latencyCfg_.targetFillFrames(rate_);
     targetFillFrames_.store(target, std::memory_order_relaxed);
-    ring_.reset(latencyCfg_.ringCapacityFrames);
-    dsp_.reset();
+    {
+        WriterGate::Quiesce quiesce(writerGate_);
+        ring_.reset(latencyCfg_.ringCapacityFrames);
+        dsp_.reset();
+    }
     resampler_.reset(target);
     fbTracker_.reset(nominalFramesPerPacket_);
 
@@ -660,8 +667,12 @@ void MoveStreamer::stop() {
         int r = libusb_set_interface_alt_setting(handle_, alt_.interfaceNumber, 0);
         LOGI("set interface %u alt 0: %s", alt_.interfaceNumber, libusb_error_name(r));
     }
-    ring_.clear();
-    dsp_.reset();
+    {
+        // The event thread is joined, so only Java writers can still touch these.
+        WriterGate::Quiesce quiesce(writerGate_);
+        ring_.clear();
+        dsp_.reset();
+    }
     LOGI("streaming stopped: packets=%lld underruns=%lld overruns=%lld packetErrors=%lld fbPackets=%lld",
          static_cast<long long>(packets_.load()), static_cast<long long>(underruns_.load()),
          static_cast<long long>(overruns_.load()), static_cast<long long>(packetErrors_.load()),
@@ -678,7 +689,10 @@ void MoveStreamer::close() {
 }
 
 int MoveStreamer::write(const int16_t* interleavedStereo, int frames) {
-    if (frames <= 0) return 0;
+    if (frames <= 0 || !interleavedStereo) return 0;
+    // A reset in progress closes the gate; drop the frames rather than touch
+    // the ring or the DSP state while they are being cleared or resized.
+    if (!writerGate_.enter()) return 0;
     // Stack-allocated chunk buffer so write() stays completely allocation-free.
     constexpr int kChunkFrames = 256;
     int16_t processed[kChunkFrames * 2];
@@ -697,6 +711,7 @@ int MoveStreamer::write(const int16_t* interleavedStereo, int frames) {
     if (totalWritten > 0) {
         producerSeen_.store(true, std::memory_order_release);
     }
+    writerGate_.leave();
     return totalWritten;
 }
 

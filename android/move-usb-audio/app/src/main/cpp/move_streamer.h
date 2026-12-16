@@ -112,6 +112,10 @@ private:
     LatencyConfig latencyCfg_{};
     std::atomic<uint32_t> targetFillFrames_{1920};
 
+    // write() runs on arbitrary Java threads while open/start/stop/
+    // setLatencyProfile reset the ring and DSP state. Every reset holds a
+    // WriterGate::Quiesce (always under mu_, so they never nest).
+    WriterGate writerGate_;
     StereoRing ring_;
     GainAndMeterProcessor dsp_;
     DriftResampler resampler_;

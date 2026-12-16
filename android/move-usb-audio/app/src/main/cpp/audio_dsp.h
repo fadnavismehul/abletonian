@@ -44,6 +44,14 @@ inline LatencyConfig latencyConfigFor(LatencyProfile profile) {
     }
 }
 
+// Largest ring any profile uses. A ring allocated at this size never has to be
+// reallocated when the latency profile changes.
+inline uint32_t maxRingCapacityFrames() {
+    return std::max({latencyConfigFor(LatencyProfile::Low).ringCapacityFrames,
+                     latencyConfigFor(LatencyProfile::Normal).ringCapacityFrames,
+                     latencyConfigFor(LatencyProfile::Safe).ringCapacityFrames});
+}
+
 // Applies smoothed linear gain and optional mono sum, clips cleanly to 16-bit
 // PCM, and records atomic peak levels and clip flags for UI polling.
 class GainAndMeterProcessor {

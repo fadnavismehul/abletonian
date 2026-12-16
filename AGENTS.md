@@ -32,6 +32,18 @@ carrying the per-install key from `~/.abletonian/bridge_key` (RFC 0004). Read
 All Live-side code, including the Drum Rack workflow, lives in
 `remote_scripts/Abletonian/`; `src/abletonian/` has no copy of it.
 
+## A third code area: the Android app
+
+`android/move-usb-audio/` is a separate Kotlin and C++ Android app that
+streams USB audio to Ableton Move. It shares no code with the two Python
+worlds above and is not part of the MCP server or the bridge. Read
+`android/move-usb-audio/README.md` before changing it. Its C++ unit tests run
+on the host with `android/move-usb-audio/host-tests/run.sh` (set
+`SANITIZE=thread` to check producer and reset races); the Gradle build and the
+instrumented tests need the Android SDK. GitHub CI runs only the Python pytest
+and ruff checks and does not build or test the Android app, so run its tests
+yourself and say in the PR what you ran.
+
 ## Adding a bridge method (the common change)
 
 A new Live capability touches, in order:
