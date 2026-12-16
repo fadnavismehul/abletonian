@@ -599,7 +599,13 @@ def build_mcp(
         return send("browse_library", request)
 
     @mcp.tool(annotations=_op("load_browser_item"))
-    def load_browser_item(track: int | str, item: str, confirm: StrictBool = False) -> str:
+    def load_browser_item(
+        track: int | str,
+        item: str,
+        confirm: StrictBool = False,
+        drum_pad: StrictInt | StrictStr | None = None,
+        device: StrictInt | StrictStr | None = None,
+    ) -> str:
         """Load an item from Live's browser onto a track: a preset, an
         instrument or effect rack, a sample, or a third-party plugin (VST or
         AU). Use insert_device to add one of Live's own devices by name; use
@@ -624,9 +630,28 @@ def build_mcp(
         loading a moment after this returns, so call list_devices to confirm;
         a warning says when nothing visible changed yet. The track you name
         is selected only for the load; the earlier selection is put back.
+
+        To load a sample or preset onto one pad of a Drum Rack, pass
+        drum_pad: the pad's MIDI note (0..127) or a name like "C1" or "F#2"
+        (Live's naming, where MIDI 60 is C3). device is the Drum Rack's index,
+        name or path from list_devices; leave it out when the track has just
+        one Drum Rack. The track-level replace rule does not apply then,
+        because the Drum Rack is the device. An empty pad loads as an additive
+        change with no confirm. A pad that already has chains refuses until
+        you pass confirm=true, because the load may replace them; the refusal
+        names the pad and its chains, so show the user and ask. The result
+        has drum_pad with note, pitch_name, name, chains_before and
+        chains_after, and a warning when the chain count did not change. Not
+        validated in Live yet.
         """
 
-        return send("load_browser_item", BrowserLoad(track=track, item=item, confirm=confirm))
+        try:
+            request = BrowserLoad(
+                track=track, item=item, confirm=confirm, drum_pad=drum_pad, device=device
+            )
+        except ValueError as exc:
+            return f"{exc}. Nothing was changed."
+        return send("load_browser_item", request)
 
     @mcp.tool(annotations=_op("read_levels"))
     def read_levels(

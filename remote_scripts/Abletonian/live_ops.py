@@ -3836,6 +3836,27 @@ def load_browser_item(song, params):
     track (``Song.view.selected_track`` is writable), calls
     ``Browser.load_item``, and puts the earlier selection back in a
     ``finally``. All of that is unverified: not yet run in Live.
+
+    Drum pad targeting (RFC 0005, issue #51; NOT validated in Live). With
+    ``drum_pad`` (a MIDI note 0..127 or a name such as "C1"), the item is
+    loaded onto that pad of a Drum Rack instead of replacing the track's
+    instrument. ``device`` names the Drum Rack (index, name or path); when it
+    is omitted the track's only ``DrumGroupDevice`` is used. A pad that has
+    no chains loads without ``confirm``; a pad that already has chains needs
+    ``confirm`` because the load may replace them. The track-level "track
+    already has devices" and "not a device under the sample roots" guards do
+    not apply, since the Drum Rack is the device and loading a sample onto a
+    pad is the point. The call also selects the rack and the pad, then puts
+    the earlier pad, device and track back in a ``finally``.
+    Live Object Model properties used (Cycling '74 LOM docs):
+    ``DrumGroupDevice.drum_pads``, ``DrumGroupDevice.view.selected_drum_pad``
+    (writable), ``DrumPad.note``, ``DrumPad.name`` and ``DrumPad.chains``.
+    Guesses, not checked in Live: that ``Browser.load_item`` targets the
+    selected pad of the selected Drum Rack, that ``Track.view.selected_device``
+    can be written (read-only in some versions; ``Song.view.select_device`` is
+    tried when it cannot), that ``DrumPad.chains`` grows after a load, and
+    that ``DrumPad.note`` uses the same numbering as ``_pitch_name`` (60 is
+    C3).
     """
 
     kind, index, track = resolve_track(song, _required(params, "track"))
@@ -3845,6 +3866,24 @@ def load_browser_item(song, params):
     confirm = params.get("confirm", False)
     if not isinstance(confirm, bool):
         raise InvalidValue("confirm must be true or false")
+    pad_ref = params.get("drum_pad")
+    device_ref = params.get("device")
+    if pad_ref is None and device_ref is not None:
+        raise InvalidValue(
+            "device is only used together with drum_pad",
+            "Pass drum_pad (a MIDI note or a name like 'C1') to load onto a Drum Rack pad.",
+        )
+    note = None
+    if pad_ref is not None:
+        if isinstance(pad_ref, bool) or not isinstance(pad_ref, (int, str)):
+            raise InvalidValue(
+                "drum_pad must be a MIDI note 0..127 or a note name like 'C1'", DRUM_PAD_HINT
+            )
+        if device_ref is not None and (
+            isinstance(device_ref, bool) or not isinstance(device_ref, (int, str))
+        ):
+            raise InvalidValue("device must be an index, name or path", DEVICE_HINT)
+        note = _parse_pitch(pad_ref)
     browser = _browser()
     root, item, names = _resolve_browser_path(browser, item_path)
     names = [root, *names]
@@ -3864,19 +3903,35 @@ def load_browser_item(song, params):
         raise InvalidValue(f"'{shown}' cannot be loaded onto a track", BROWSER_HINT)
 
     before = _device_names(track)
-    if root not in EFFECT_ROOTS and before and not confirm:
-        listing = ", ".join(entry["name"] for entry in before)
-        raise NeedsConfirmation(
-            f"track '{_str(track.name)}' already has devices ({listing}). Loading "
-            f"'{_str(_get(item, 'name'))}' replaces the track's current instrument if it is an "
-            "instrument or a sound. Nothing was changed."
-        )
-    if root not in DEVICE_ROOTS and not bool(_get(item, "is_device", False)) and not confirm:
-        raise NeedsConfirmation(
-            f"'{shown}' is under '{root}' and is not marked as a device; loading it onto "
-            f"'{_str(track.name)}' may add or replace clips or instruments (unverified in Live). "
-            "Nothing was changed."
-        )
+    pad_target = None
+    chains_before = 0
+    if note is not None:
+        rack, rack_name, pad = _resolve_drum_pad(track, device_ref, note)
+        pad_target = (rack, rack_name, pad)
+        pad_chains = _tuple(_get(pad, "chains", ()))
+        chains_before = len(pad_chains)
+        if chains_before and not confirm:
+            chain_names = _some(_str(_get(chain, "name")) for chain in pad_chains)
+            raise NeedsConfirmation(
+                f"pad {note} ({_pitch_name(note)}, '{_str(_get(pad, 'name'))}') of Drum Rack "
+                f"'{rack_name}' on '{_str(track.name)}' already has {chains_before} "
+                f"chain(s): {chain_names}. Loading '{_str(_get(item, 'name'))}' may replace "
+                "them. Nothing was changed."
+            )
+    else:
+        if root not in EFFECT_ROOTS and before and not confirm:
+            listing = ", ".join(entry["name"] for entry in before)
+            raise NeedsConfirmation(
+                f"track '{_str(track.name)}' already has devices ({listing}). Loading "
+                f"'{_str(_get(item, 'name'))}' replaces the track's current instrument if it "
+                "is an instrument or a sound. Nothing was changed."
+            )
+        if root not in DEVICE_ROOTS and not bool(_get(item, "is_device", False)) and not confirm:
+            raise NeedsConfirmation(
+                f"'{shown}' is under '{root}' and is not marked as a device; loading it onto "
+                f"'{_str(track.name)}' may add or replace clips or instruments (unverified in "
+                "Live). Nothing was changed."
+            )
 
     view = _get(song, "view")
     if view is None:
@@ -3885,6 +3940,11 @@ def load_browser_item(song, params):
             "Load the item in Live yourself.",
         )
     previous = _get(view, "selected_track")
+    previous_device = previous_pad = None
+    track_view = _get(track, "view")
+    if pad_target is not None:
+        previous_device = _get(track_view, "selected_device")
+        previous_pad = _get(_get(pad_target[0], "view"), "selected_drum_pad")
     load_error = None
     try:
         view.selected_track = track
@@ -3892,11 +3952,34 @@ def load_browser_item(song, params):
             raise LiveOpsError(
                 f"Live did not select track '{_str(track.name)}', so nothing was loaded"
             )
+        if pad_target is not None:
+            rack, rack_name, pad = pad_target
+            _select_device(view, track_view, rack)
+            rack_view = _get(rack, "view")
+            if rack_view is None:
+                raise LiveOpsError(
+                    f"Drum Rack '{rack_name}' exposes no view, so its pad cannot be selected "
+                    "and nothing was loaded"
+                )
+            rack_view.selected_drum_pad = pad
+            if not _is_pad_selected(rack_view, pad):
+                raise LiveOpsError(
+                    f"Live did not select pad {note} ({_pitch_name(note)}) of Drum Rack "
+                    f"'{rack_name}', so nothing was loaded"
+                )
         browser.load_item(item)
     except Exception as exc:
         load_error = exc
     finally:
-        restore_error = _restore_selection(view, previous)
+        restore_errors = []
+        if pad_target is not None:
+            restore_errors.append(
+                _restore_pad(_get(pad_target[0], "view"), previous_pad, pad_target[2])
+            )
+            if previous_device is not None:
+                restore_errors.append(_restore_device(view, track_view, previous_device))
+        restore_errors.append(_restore_selection(view, previous))
+        restore_error = " ".join(error for error in restore_errors if error) or None
     if load_error is not None:
         message = f"Live could not load '{shown}' onto '{_str(track.name)}': {load_error}"
         if restore_error:
@@ -3916,7 +3999,24 @@ def load_browser_item(song, params):
             "confirm what is there."
         ),
     }
-    if [(d["name"], d["class_name"]) for d in before] == [
+    if pad_target is not None:
+        rack, rack_name, pad = pad_target
+        chains_after = len(_tuple(_get(pad, "chains", ())))
+        result["drum_pad"] = {
+            "device": rack_name,
+            "note": note,
+            "pitch_name": _pitch_name(note),
+            "name": _str(_get(pad, "name")),
+            "chains_before": chains_before,
+            "chains_after": chains_after,
+        }
+        if chains_before == chains_after:
+            result["warning"] = (
+                f"The pad's chain count did not change ({chains_after}). The load may still "
+                "be in progress, may have replaced the pad's existing chain, or Live may "
+                "have loaded nothing. Check the pad with list_devices."
+            )
+    elif [(d["name"], d["class_name"]) for d in before] == [
         (d["name"], d["class_name"]) for d in after
     ]:
         result["warning"] = (
@@ -3927,6 +4027,116 @@ def load_browser_item(song, params):
     if restore_error:
         result["warning_selection"] = restore_error
     return result
+
+
+DRUM_PAD_HINT = (
+    "Pass the pad's MIDI note (0..127) or a name like 'C1' (MIDI 60 is C3), and optionally "
+    "device (the Drum Rack's index, name or path from list_devices)."
+)
+
+
+def _resolve_drum_pad(track, device_ref, note):
+    """Find the Drum Rack and the pad for ``note``. Returns ``(rack, rack_name, pad)``."""
+
+    track_name = _str(track.name)
+    if device_ref is None:
+        racks = [
+            (i, d)
+            for i, d in enumerate(_tuple(_get(track, "devices", ())))
+            if _str(_get(d, "class_name")) == "DrumGroupDevice"
+        ]
+        if not racks:
+            raise NotFound(
+                f"track '{track_name}' has no Drum Rack, so drum_pad {note} cannot be loaded",
+                "Insert a Drum Rack on the track first, or load onto a track that has one.",
+            )
+        if len(racks) > 1:
+            listing = ", ".join(f"{i}: {_str(_get(d, 'name'))}" for i, d in racks)
+            raise InvalidValue(
+                f"track '{track_name}' has several Drum Racks ({listing}); say which one",
+                "Pass device as the Drum Rack's index, name or path.",
+            )
+        rack = racks[0][1]
+    else:
+        _path, _idx, rack, _owner = resolve_device_path(track, device_ref)
+        if _str(_get(rack, "class_name")) != "DrumGroupDevice":
+            raise InvalidValue(
+                f"device '{_str(_get(rack, 'name'))}' on '{track_name}' is not a Drum Rack "
+                f"(it is {_str(_get(rack, 'class_name')) or 'unknown'})",
+                DEVICE_HINT,
+            )
+    rack_name = _str(_get(rack, "name"))
+    pads = _tuple(_get(rack, "drum_pads", ()))
+    for pad in pads:
+        if _get(pad, "note") == note:
+            return rack, rack_name, pad
+    notes = sorted(
+        _get(p, "note") for p in pads if isinstance(_get(p, "note"), int)
+    )
+    raise NotFound(
+        f"Drum Rack '{rack_name}' on '{track_name}' has no pad for note {note} "
+        f"({_pitch_name(note)}); it has {len(pads)} pads"
+        + (f" from note {notes[0]} to {notes[-1]}" if notes else ""),
+        DRUM_PAD_HINT,
+    )
+
+
+def _is_pad_selected(rack_view, pad):
+    selected = _get(rack_view, "selected_drum_pad")
+    if selected is None:
+        return False
+    if _same(selected, pad):
+        return True
+    if _get(selected, "_live_ptr") is not None and _get(pad, "_live_ptr") is not None:
+        return False
+    return _get(selected, "note") == _get(pad, "note")
+
+
+def _select_device(song_view, track_view, device):
+    """Best effort: make ``device`` the track's selected device. Never raises.
+
+    ``Track.View.selected_device`` is writable in the spec for this change; if
+    Live refuses, ``Song.View.select_device`` is tried. Unverified in Live.
+    """
+
+    try:
+        track_view.selected_device = device
+        return
+    except Exception:  # noqa: BLE001 - fall through to the song view
+        pass
+    try:
+        song_view.select_device(device)
+    except Exception:  # noqa: BLE001 - the pad check decides whether this mattered
+        pass
+
+
+def _restore_device(song_view, track_view, previous):
+    try:
+        track_view.selected_device = previous
+        return None
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        song_view.select_device(previous)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return (
+            f"Putting the earlier device selection back failed ({exc}), so the device "
+            "selected in Live may have changed."
+        )
+
+
+def _restore_pad(rack_view, previous, current):
+    if previous is None or rack_view is None or _same(previous, current):
+        return None
+    try:
+        rack_view.selected_drum_pad = previous
+    except Exception as exc:  # noqa: BLE001
+        return (
+            f"Putting the earlier Drum Rack pad selection back failed ({exc}), so the pad "
+            "selected in Live may have changed."
+        )
+    return None
 
 
 def _device_names(track):

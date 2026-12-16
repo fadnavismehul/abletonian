@@ -705,6 +705,51 @@ class BrowserToolTests(unittest.TestCase):
             ],
         )
 
+    def test_load_onto_a_drum_pad(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        description = tools["load_browser_item"].description
+        self.assertIn("drum_pad", description)
+        self.assertIn("confirm=true", description)
+        self.assertIn("drum_pad", tools["load_browser_item"].input_schema["properties"])
+        self.assertIn("device", tools["load_browser_item"].input_schema["properties"])
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item",
+                {"track": 0, "item": "drums/Kit", "drum_pad": "C1", "device": 1},
+            )
+        )
+        asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item",
+                {"track": 0, "item": "drums/Kit", "drum_pad": 36, "confirm": True},
+            )
+        )
+        result = asyncio.run(
+            self.mcp.call_tool(
+                "load_browser_item", {"track": 0, "item": "drums/Kit", "drum_pad": 300}
+            )
+        )
+        self.assertIn("Nothing was changed", result.content[0].text)  # type: ignore[attr-defined]
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                (
+                    "ableton.load_browser_item",
+                    {
+                        "track": 0,
+                        "item": "drums/Kit",
+                        "confirm": False,
+                        "drum_pad": "C1",
+                        "device": 1,
+                    },
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": 0, "item": "drums/Kit", "confirm": True, "drum_pad": 36},
+                ),
+            ],
+        )
+
     def test_load_cannot_be_batched(self) -> None:
         operations = [
             {"method": "ableton.load_browser_item", "params": {"track": 0, "item": "a/b"}}

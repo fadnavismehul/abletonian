@@ -558,6 +558,10 @@ class BrowserWireTests(unittest.TestCase):
         adapter.browse_library(BrowseQuery(path="sounds/Brass", query="trum", limit=10))
         adapter.load_browser_item(BrowserLoad(track="Kick", item="sounds/Pads/Warm Pad"))
         adapter.load_browser_item(BrowserLoad(track=2, item="drums/808 Core Kit", confirm=True))
+        adapter.load_browser_item(
+            BrowserLoad(track=0, item="drums/808 Core Kit", drum_pad=" F#2 ", device="Kit")
+        )
+        adapter.load_browser_item(BrowserLoad(track=0, item="a/b", drum_pad=36, confirm=True))
 
         self.assertEqual(
             bridge.calls,
@@ -575,8 +579,36 @@ class BrowserWireTests(unittest.TestCase):
                     "ableton.load_browser_item",
                     {"track": 2, "item": "drums/808 Core Kit", "confirm": True},
                 ),
+                (
+                    "ableton.load_browser_item",
+                    {
+                        "track": 0,
+                        "item": "drums/808 Core Kit",
+                        "confirm": False,
+                        "drum_pad": "F#2",
+                        "device": "Kit",
+                    },
+                ),
+                (
+                    "ableton.load_browser_item",
+                    {"track": 0, "item": "a/b", "confirm": True, "drum_pad": 36},
+                ),
             ],
         )
+
+    def test_bad_drum_pad_and_device_are_refused_before_sending(self) -> None:
+        for kwargs in (
+            {"drum_pad": True},
+            {"drum_pad": 128},
+            {"drum_pad": -1},
+            {"drum_pad": "  "},
+            {"drum_pad": 2.5},
+            {"drum_pad": 36, "device": True},
+            {"drum_pad": 36, "device": " "},
+            {"device": "Kit"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                BrowserLoad(track=0, item="a/b", **kwargs)  # type: ignore[arg-type]
 
     def test_bad_limits_are_refused_before_sending(self) -> None:
         for limit in (0, 201, True, 2.5):
