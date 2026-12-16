@@ -226,6 +226,18 @@ class RemoteScriptAdapter:
         return self._send(change)
 
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]:
+        if change.drum_pad is not None:
+            # An older Remote Script ignores drum_pad and would replace the
+            # track's instrument instead, so require the capability. This
+            # reads health once if it has not been read yet.
+            if "load_browser_item_drum_pad" not in self.capabilities():
+                raise AdapterRefused(
+                    "the installed Remote Script does not support loading onto a Drum Rack "
+                    "pad (no load_browser_item_drum_pad capability). Nothing was changed.",
+                    "unsupported_by_script",
+                    "Reinstall the Remote Script with scripts.install_remote_script, then "
+                    "switch the Abletonian Control Surface slot to None and back in Live.",
+                )
         return self._send(change)
 
     def select_track(self, request: TrackSelect) -> dict[str, Any]:

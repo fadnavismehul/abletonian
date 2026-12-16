@@ -551,7 +551,14 @@ class ClipColorWireTests(unittest.TestCase):
 
 class BrowserWireTests(unittest.TestCase):
     def test_browse_and_load(self) -> None:
-        bridge = RecordingBridge()
+        bridge = RecordingBridge(
+            {
+                "daw.health": {
+                    **HEALTH,
+                    "capabilities": ["load_browser_item", "load_browser_item_drum_pad"],
+                }
+            }
+        )
         adapter = RemoteScriptAdapter(bridge)
 
         adapter.browse_library(BrowseQuery())
@@ -579,6 +586,7 @@ class BrowserWireTests(unittest.TestCase):
                     "ableton.load_browser_item",
                     {"track": 2, "item": "drums/808 Core Kit", "confirm": True},
                 ),
+                ("daw.health", {"target_daw": "ableton"}),
                 (
                     "ableton.load_browser_item",
                     {
@@ -595,6 +603,16 @@ class BrowserWireTests(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_drum_pad_load_is_refused_when_the_script_lacks_the_capability(self) -> None:
+        bridge = RecordingBridge({"daw.health": HEALTH})
+        adapter = RemoteScriptAdapter(bridge)
+        with self.assertRaisesRegex(AdapterRefused, "Reinstall the Remote Script"):
+            adapter.load_browser_item(BrowserLoad(track=0, item="a/b", drum_pad=36))
+        self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
+        # Without drum_pad nothing is checked and the call goes through.
+        adapter.load_browser_item(BrowserLoad(track=0, item="a/b"))
+        self.assertEqual(bridge.calls[-1][0], "ableton.load_browser_item")
 
     def test_bad_drum_pad_and_device_are_refused_before_sending(self) -> None:
         for kwargs in (

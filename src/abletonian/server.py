@@ -636,13 +636,17 @@ def build_mcp(
         (Live's naming, where MIDI 60 is C3). device is the Drum Rack's index,
         name or path from list_devices; leave it out when the track has just
         one Drum Rack. The track-level replace rule does not apply then,
-        because the Drum Rack is the device. An empty pad loads as an additive
-        change with no confirm. A pad that already has chains refuses until
-        you pass confirm=true, because the load may replace them; the refusal
-        names the pad and its chains, so show the user and ask. The result
-        has drum_pad with note, pitch_name, name, chains_before and
-        chains_after, and a warning when the chain count did not change. Not
-        validated in Live yet.
+        because the Drum Rack is the device. An empty pad loads with no
+        confirm. A pad that already has chains (or whose chains cannot be
+        read) refuses until you pass confirm=true, because the load may
+        replace them; the refusal names the pad and its chains, so show the
+        user and ask. Items outside samples and the device folders still need
+        confirm. The result has drum_pad with note, pitch_name, name,
+        chains_before and chains_after, and a warning when the chain count did
+        not change. Checked in Live 12.4.17 on 2026-12-16 for empty pads (a
+        sample loads, chains 0 -> 1) and for the refusal on occupied pads; not
+        shown yet: that a confirmed load replaces an occupied pad's chain.
+        The Remote Script must be reinstalled to support drum_pad.
         """
 
         try:

@@ -541,9 +541,6 @@ class LoadTests(BrowserTestCase):
         self.assertNotIn("cannot be inserted yet", raised.exception.hint)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DrumRackKit:
     """A Drum Rack LOM shape: ``drum_pads`` with ``note``/``name``/``chains``, and a view."""
@@ -596,6 +593,27 @@ class TrackView:
         object.__setattr__(self, key, value)
 
 
+class StuckTrackView:
+    """A track view that ignores writes to selected_device."""
+
+    def __init__(self, selected):
+        self.selected_device = selected
+
+    def __setattr__(self, key, value):
+        if key != "selected_device" or not hasattr(self, "selected_device"):
+            object.__setattr__(self, key, value)
+
+
+class UnreadableTrackView:
+    @property
+    def selected_device(self):
+        raise RuntimeError("cannot read")
+
+    @selected_device.setter
+    def selected_device(self, device):
+        pass
+
+
 class DrumPadLoadTests(BrowserTestCase):
     def setUp(self):
         super().setUp()
@@ -643,11 +661,86 @@ class DrumPadLoadTests(BrowserTestCase):
         self.assertEqual(result["drum_pad"]["note"], 24)
         self.assertEqual(self.loaded_pads[0][1], 24)
 
-    def test_track_and_device_guards_do_not_apply_to_a_pad(self):
-        self.kit.browser.user_folders[0].children += (Item("Snare Hit"),)
-        # the track has devices and the item is a non-device sample outside the roots
-        self.load_pad(pad=38, item="user_folders/Sample Packs/Snare Hit")
+    def test_track_guard_does_not_apply_to_a_sample_or_device_root(self):
+        self.kit.browser.samples = folder("Samples", Item("Snare Hit"))
+        # the track has devices, but the sample goes onto a pad
+        self.load_pad(pad=38, item="samples/Snare Hit")
         self.assertEqual(self.loaded_pads, [("Snare Hit", 38)])
+        self.load_pad(pad=36, item="drums/808 Core Kit")
+        self.assertEqual(len(self.loaded_pads), 2)
+
+    def test_clip_guard_still_applies_to_other_roots_with_a_pad(self):
+        self.kit.browser.clips = folder("Clips", Item("Loop Clip"))
+        self.kit.browser.packs = folder("Packs", Item("Pack Item"))
+        for path in (
+            "user_folders/Sample Packs/Kick Loop",
+            "user_library/Presets/My Lead",
+            "clips/Loop Clip",
+            "packs/Pack Item",
+        ):
+            with self.subTest(path=path), self.assertRaises(NeedsConfirmation):
+                self.load_pad(pad=38, item=path)
+        self.assertEqual(self.loaded_pads, [])
+        self.load_pad(pad=38, item="user_folders/Sample Packs/Kick Loop", confirm=True)
+        self.assertEqual(self.loaded_pads, [("Kick Loop", 38)])
+
+    def test_unreadable_chains_are_treated_as_occupied(self):
+        class Broken:
+            note = 38
+            name = "Hat"
+
+            @property
+            def chains(self):
+                raise RuntimeError("no chains")
+
+        self.rack.drum_pads = (*self.rack.drum_pads[:2], Broken())
+        with self.assertRaises(NeedsConfirmation) as raised:
+            self.load_pad(pad=38)
+        self.assertIn("treated as occupied", str(raised.exception))
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.rack.pad_writes, [])
+
+    def test_missing_chains_attribute_is_treated_as_occupied(self):
+        self.rack.drum_pads = (SimpleNamespace(note=38, name="Hat"),)
+        with self.assertRaises(NeedsConfirmation):
+            self.load_pad(pad=38)
+
+    def test_unreadable_chains_with_confirm_load_and_warn(self):
+        class Broken:
+            note = 38
+            name = "Hat"
+
+            @property
+            def chains(self):
+                raise RuntimeError("no chains")
+
+        self.rack.drum_pads = (Broken(),)
+        self.kit.browser.load_item = lambda item: self.loaded_pads.append(item.name)
+        result = self.load_pad(pad=38, confirm=True)
+        self.assertEqual(self.loaded_pads, ["808 Core Kit"])
+        self.assertIsNone(result["drum_pad"]["chains_before"])
+        self.assertIn("would not report", result["warning"])
+
+    def test_rack_not_selected_stops_before_loading_and_restores(self):
+        self.track.view = StuckTrackView(self.other)
+        with self.assertRaisesRegex(LiveOpsError, "did not make Drum Rack 'Kit' the selected"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+        self.assertEqual(self.rack.pad_writes, [])
+        self.assertEqual(self.kit.song.view.selected_track.name, "Vox")
+
+    def test_unreadable_selected_device_stops_before_loading(self):
+        self.track.view = UnreadableTrackView()
+        with self.assertRaisesRegex(LiveOpsError, "would not say which device"):
+            self.load_pad(pad=38)
+        self.assertEqual(self.loaded_pads, [])
+
+    def test_selection_is_not_rewritten_when_unchanged(self):
+        self.track.view = TrackView(self.rack)
+        self.rack.view._pad = self.rack.pad(38)
+        result = self.load_pad(pad=38)
+        self.assertNotIn("warning_selection", result)
+        self.assertEqual(self.rack.pad_writes, [38])
 
     def test_occupied_pad_is_refused_then_confirmed(self):
         with self.assertRaises(NeedsConfirmation) as raised:
@@ -686,6 +779,24 @@ class DrumPadLoadTests(BrowserTestCase):
         self.assertIs(self.track.view.selected_device, self.other)
         self.assertEqual(self.track.view.writes, ["Kit", "Utility"])
         self.assertEqual(self.rack.pad_writes, [38, 36])
+
+    def test_device_selection_is_restored_when_the_rack_was_selected_before(self):
+        # Live 12.4.17 (2026-12-16): after a pad load Live selects the new chain's
+        # device, so a rack that was selected before must be selected again.
+        self.track.view = TrackView(self.rack)
+        chain_device = SimpleNamespace(name="Simpler", class_name="OriginalSimpler")
+        original_load = self.kit.browser.load_item
+
+        def load_item(item):
+            original_load(item)
+            self.track.view.selected_device = chain_device
+
+        self.kit.browser.load_item = load_item
+
+        result = self.load_pad(pad=38)
+
+        self.assertNotIn("warning_selection", result)
+        self.assertIs(self.track.view.selected_device, self.rack)
 
     def test_selection_is_restored_when_the_load_fails(self):
         self.rack.view._pad = self.rack.pad(36)
@@ -767,3 +878,7 @@ class DrumPadLoadTests(BrowserTestCase):
         with self.assertRaises(NeedsConfirmation):
             self.load(track="Kick", item="sounds/Pads/Warm Pad")
         self.assertEqual(self.loaded_pads, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

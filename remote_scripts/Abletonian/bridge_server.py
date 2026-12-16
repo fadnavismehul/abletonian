@@ -297,6 +297,10 @@ class AbletonianBridgeControlSurface(ControlSurface):
                 "set_clip_name",
                 "browse_library",
                 "load_browser_item",
+                # drum_pad and device params of load_browser_item (RFC 0005).
+                # Clients refuse a drum_pad load without it, because an
+                # older script would ignore drum_pad and replace the instrument.
+                "load_browser_item_drum_pad",
                 "create_midi_clip",
                 "get_clip_notes",
                 "write_clip_notes",

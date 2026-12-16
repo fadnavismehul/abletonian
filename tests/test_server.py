@@ -167,6 +167,16 @@ class PassthroughBridge:
 
     def request(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         self.requests.append((method, params or {}))
+        if method == "daw.health":
+            return {
+                "target_daw": "ableton",
+                "adapter_type": "ableton_remote_script",
+                "adapter_version": "0.13.0",
+                "live_version": "12.4.17",
+                "protocol_version": "abletonian.bridge.v1",
+                "capabilities": ["load_browser_item", "load_browser_item_drum_pad"],
+                "unsupported_capabilities": [],
+            }
         return {"ok": True}
 
 
@@ -731,7 +741,7 @@ class BrowserToolTests(unittest.TestCase):
         )
         self.assertIn("Nothing was changed", result.content[0].text)  # type: ignore[attr-defined]
         self.assertEqual(
-            self.bridge.requests,
+            [r for r in self.bridge.requests if r[0] != "daw.health"],
             [
                 (
                     "ableton.load_browser_item",

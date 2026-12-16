@@ -59,7 +59,7 @@ Claude Code ──stdio MCP──▶ abletonian (Python 3.10+)
 | `create_midi_clip` | `ableton.create_midi_clip` | Create an arrangement MIDI clip on a MIDI track (`Track.create_midi_clip(start_beats, length_beats)`, Live 12+), optionally named and filled with notes; fails closed via `Track.delete_clip` if naming or note writing fails, and refuses overlaps with existing arrangement clips. Additive, one undo step, batchable. Checked in Live 12.4.17 on 2026-12-15 and 2026-12-16 (issue #48). |
 | `write_clip_notes` | `ableton.write_clip_notes` | Write notes (`pitch` 0..127 or `"C3"`/`"F#1"`, `start_beats`, `duration_beats`, `velocity`, `mute`) into an arrangement MIDI clip (`Clip.add_new_notes`). `mode="add"` keeps existing notes; `mode="replace"` clears existing notes first (`Clip.remove_notes_extended`) and requires `confirm=true` if the clip has notes (restores old notes if adding fails). Transformative, one undo step, batchable. Checked in Live 12.4.17 on 2026-12-15 (issue #48). |
 | `browse_library` | `ableton.browse_library` | List or search Live's browser (`Application.browser`) to find a preset, rack, sample or plugin to load. `path` is a root (`instruments`, `sounds`, `drums`, `audio_effects`, `midi_effects`, `max_for_live`, `plugins`, `clips`, `samples`, `packs`, `user_library`, `current_project`, `user_folders`; "Audio Effects" also works) plus child names joined with `/` (a `/` inside a name is written `\/`). Without `query` it lists direct children, or the roots; with `query` it searches names (case-insensitive substring) under the path or every root, breadth first, and stops after 5,000 items or 2.0 seconds with `"truncated": true` and a note to give a `path`. `limit` defaults to 50, at most 200. Items carry `name`, `path`, `is_folder`, `is_loadable`, `is_device` and `uri`. Read-only: never changes the Set or the selection. See [Browser](#browser). Checked in Live 12.4.17 on 2026-12-15 (RFC 0005, issue #51). |
-| `load_browser_item` | `ableton.load_browser_item` | Load a browser item (by its `path` from `browse_library`) onto a track with `Browser.load_item`, after selecting the track and before putting the earlier selection back. The item must be loadable. Outside `audio_effects` and `midi_effects`, a track that already has devices needs `confirm=true`, because an instrument or sound replaces the current instrument; the refusal names the devices. An item that is not a device and sits outside the device roots (samples, clips, packs, `user_library`, `current_project`, `user_folders`) also needs `confirm=true`, even on an empty track, because it may add or replace clips (refusal checked in Live 12.4.17 on 2026-12-16; confirmed load unit-tested only). Returns the devices before and after, a note to check with `list_devices`, and a warning when nothing visible changed. Optional `drum_pad` (MIDI note 0..127 or a name like `C1`) and `device` (Drum Rack index, name or path; omit it when the track has one `DrumGroupDevice`) load onto one pad: an empty pad needs no `confirm`, a pad that already has chains needs `confirm=true` (the refusal names the pad and its chains), and the track-level replace and sample-root guards do not apply; the result adds `drum_pad` (`note`, `pitch_name`, `name`, `chains_before`, `chains_after`) and warns when the chain count did not change. Drum pad targeting (adapter 0.13.0) was validated in Live 12.4.17 on 2026-12-16 (see the validation log). Transformative, one undo step, not batchable. See [Browser](#browser). Checked in Live 12.4.17 on 2026-12-15 (RFC 0005, issue #51). |
+| `load_browser_item` | `ableton.load_browser_item` | Load a browser item (by its `path` from `browse_library`) onto a track with `Browser.load_item`, after selecting the track and before putting the earlier selection back. The item must be loadable. Outside `audio_effects` and `midi_effects`, a track that already has devices needs `confirm=true`, because an instrument or sound replaces the current instrument; the refusal names the devices. An item that is not a device and sits outside the device roots (samples, clips, packs, `user_library`, `current_project`, `user_folders`) also needs `confirm=true`, even on an empty track, because it may add or replace clips (refusal checked in Live 12.4.17 on 2026-12-16; confirmed load unit-tested only). Returns the devices before and after, a note to check with `list_devices`, and a warning when nothing visible changed. Optional `drum_pad` (MIDI note 0..127 or a name like `C1`) and `device` (Drum Rack index, name or path; omit it when the track has one `DrumGroupDevice`) load onto one pad: an empty pad needs no `confirm`, a pad that already has chains, or whose chains cannot be read, needs `confirm=true` (the refusal names the pad and its chains), and the track-level "track has devices" guard does not apply (the clip guard still applies except for items under `samples` or a device root); the result adds `drum_pad` (`note`, `pitch_name`, `name`, `chains_before`, `chains_after`) and warns when the chain count did not change. The server refuses `drum_pad` unless the Remote Script advertises `load_browser_item_drum_pad`. Drum pad targeting (adapter 0.13.0) was partly checked in Live 12.4.17 on 2026-12-16: occupied-pad refusal, empty-pad load (chains 0 -> 1) and undo are shown; a confirmed replace of an occupied pad and the capability check are not (see the validation log). Transformative, one undo step, not batchable. See [Browser](#browser). Checked in Live 12.4.17 on 2026-12-15 (RFC 0005, issue #51). |
 | `set_track_properties` | `ableton.set_track_properties` | Rename and recolour (`"#RRGGBB"` or a palette index). Live shows a return's letter in front of its name, so a leading `A-` is dropped when renaming return A. |
 | `set_device_properties` | `ableton.set_device_properties` | Rename a device (`Device.name`), at the top of a track or inside racks by its path. Transformative. Returns the name and printed path before and after; renaming can change the device's own path and a same-named sibling's (issue #46). |
 | `set_chain_properties` | `ableton.set_chain_properties` | Rename a rack chain (`Chain.name`). `chain` is the rack's path plus the chain's name or index: `"Vocal Rack/Main"`, `"Drum Rack/returns/0"`. Transformative. Returns the name and path before and after. |
@@ -222,16 +222,22 @@ selection is restored in a `finally`, even when `load_item` raises; if that
 restore fails the result (or the error) says so. The load is wrapped in one
 undo step through `UNDO_STEP_METHODS`, not `BATCHABLE_METHODS`.
 
-Drum pad targeting (adapter 0.13.0, validated in Live 12.4.17 on 2026-12-16) adds `drum_pad` and
+Drum pad targeting (adapter 0.13.0, partly checked in Live 12.4.17 on 2026-12-16; see the validation log) adds `drum_pad` and
 `device` to `load_browser_item`. It selects the track, the Drum Rack
 (`Track.view.selected_device`, with `Song.view.select_device` as a fallback)
 and the pad (`DrumGroupDevice.view.selected_drum_pad`), refuses before loading
-if the pad did not become selected, calls `load_item`, and restores the pad,
-device and track in a `finally`. Pads are matched by `DrumPad.note` and
-occupancy is `len(DrumPad.chains)`. Guesses: `load_item` targets the selected
-pad of the selected rack, `Track.View.selected_device` is writable, `chains`
-grows after a load, and `DrumPad.note` uses the numbering of `_pitch_name`
-(MIDI 60 is C3).
+if the rack did not become the selected device (or the selection cannot be
+read) or the pad did not become selected, calls `load_item`, and restores the
+pad, device and track in a `finally`, only when they changed. Pads are matched
+by `DrumPad.note` and occupancy is `len(DrumPad.chains)`; a pad whose chains
+cannot be read counts as occupied and needs `confirm`. The adapter refuses a
+`drum_pad` load when `daw.health` lacks `load_browser_item_drum_pad`, so an
+older Remote Script cannot replace the instrument by ignoring `drum_pad`; this
+check is unit-tested only. Confirmed in Live on 2026-12-16: `load_item` loads
+onto the selected pad of an empty pad, and `chains` grows after that load.
+Guesses: `Track.View.selected_device` is writable, and `DrumPad.note` uses the
+numbering of `_pitch_name` (MIDI 60 is C3). Not shown: that a confirmed load
+replaces an occupied pad's chain.
 
 To check in Live: whether `load_item` follows the selection at once, whether
 the device list changes before the call returns (the result's
@@ -553,13 +559,13 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
 
 ### 2026-12-16 (drum pad loading, issue #51), Live 12.4.17 Suite, macOS
 
-`live_ops.py` 0.13.0 installed with `scripts.install_remote_script` and reloaded with `daw.reload`. (`bridge_server.py` still reported 0.12.0 because its slot was not toggled; only `live_ops.py` changed behaviour.) Set: `1-C78 Core Kit`, all changes undone, nothing saved.
+`live_ops.py` 0.13.0 installed with `scripts.install_remote_script` and reloaded with `daw.reload`. `bridge_server.py` was not reloaded (its slot was not toggled), so `daw.health` was not shown to report 0.13.0 and the `load_browser_item_drum_pad` capability check was not exercised in Live. Set: `1-C78 Core Kit`, all changes undone, nothing saved.
 
 - Occupied pads, no `confirm`: pad 36 (C1, `Bassdrum`) and pad 40 (E1, `Tamb`) refused with `confirmation_required`, naming the pad and its chain. Nothing changed.
 - Empty pads, no `confirm`: pads 60 (C3) and 100 (E6) loaded `samples/1_subba_C1.aif`, `chains_before` 0 and `chains_after` 1, with no warning. `devices_before` and `devices_after` unchanged, as expected for a pad load.
 - Confirmed load onto occupied pad 36: ok, but the result reported `chains_before` 1, `chains_after` 1, and the pad name still `Bassdrum`, with the "chain count did not change" warning. The result read the pad before Live finished, so whether the chain was replaced is not confirmed by this run.
 - Errors: unknown `device` named the track's devices; pad name `H9` was refused with the note-name hint.
-- Selection: the selected track was `1-C78 Core Kit` before and after each call. No `warning_selection` appeared.
+- Selection: the selected track was `1-C78 Core Kit` before and after each call, and no `warning_selection` appeared. The selected device was the Simpler `Kick C78` inside the rack before and after the final runs (Live reselects it when the track is selected), so restoring a selected Rack device is covered by a unit test only. A first version compared the earlier device with the rack instead of with what Live had selected after the load; that was fixed during this run.
 - Undo: 2 steps removed the two empty-pad loads and 1 step removed the confirmed load; the rack still had 16 chains with `Rimshot` first. `git diff -- testing/` empty.
 
 ### 2026-12-16 (queue dispatch and meter mixing), Live 12.4.17 Suite, macOS

@@ -610,8 +610,11 @@ class BrowserLoad(_Request):
 
     ``drum_pad`` (a MIDI note 0..127 or a name such as "C1") loads onto that
     pad of a Drum Rack; ``device`` names the rack (index, name or path) and may
-    be omitted when the track has exactly one. A pad that already has chains
-    needs ``confirm``. Not validated in Live.
+    be omitted when the track has exactly one. A pad that already has chains,
+    or whose chains cannot be read, needs ``confirm``. The Remote Script must
+    advertise ``load_browser_item_drum_pad``. Checked in Live 12.4.17 on
+    2026-12-16 for empty and occupied pads (refusal, 0 -> 1 chains, one undo
+    step); not shown: that a confirmed load replaces an occupied pad's chain.
     """
 
     OPERATION: ClassVar[str] = "load_browser_item"
