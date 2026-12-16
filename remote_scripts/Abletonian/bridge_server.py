@@ -6,6 +6,7 @@ import hmac
 import importlib
 import json
 import os
+import queue
 import secrets
 import socket
 import struct
@@ -45,7 +46,7 @@ HOST = "127.0.0.1"
 # (RFC 0004). Must match DEFAULT_BRIDGE_PORT in src/abletonian/config.py.
 PORT = 39877
 PROTOCOL_VERSION = "abletonian.bridge.v2"
-ADAPTER_VERSION = "0.11.0"
+ADAPTER_VERSION = "0.11.1"
 # The per-install key every request must carry (RFC 0004). Same path as
 # DEFAULT_BRIDGE_KEY_PATH in src/abletonian/bridge/client.py.
 KEY_PATH = os.path.join(os.path.expanduser("~"), ".abletonian", "bridge_key")
@@ -65,6 +66,9 @@ REQUEST_RUN_TIMEOUT_SECONDS = 25.0
 BATCH_OPERATION_TICK_DELAY = 1
 # ableton.read_levels takes one meter sample every this many Live ticks.
 LEVEL_SAMPLE_TICK_DELAY = 1
+# The main-thread queue pump reschedules itself this many Live ticks apart
+# (issue #9). update_display drains the queue too, so this is the backstop.
+QUEUE_PUMP_TICK_DELAY = 1
 # How much longer than its window a level read may take (slow or skipped
 # ticks) before the socket thread gives up on it. With the start timeout of
 # the setup call, a read ends within seconds + 10 s; the MCP server's client
@@ -104,14 +108,78 @@ class AbletonianBridgeControlSurface(ControlSurface):
             # Fail closed: without a key every request is refused.
             self._log(f"could not create the bridge key at {KEY_PATH}: {exc}")
         self._live_ops_stamp = _file_stamp(getattr(live_ops, "__file__", None))
+        # The socket thread puts (delay, callback) here; Live's main thread
+        # drains it (issue #9). The socket thread never calls schedule_message.
+        self._main_thread_queue = queue.Queue()
+        self._disconnected = False
         self._server = _BridgeServer(self)
         self._server.start()
+        self._start_queue_pump()
         self._log(f"Abletonian bridge started on {HOST}:{PORT}")
 
     def disconnect(self):
+        # Stop the pump first so it does not reschedule after teardown.
+        self._disconnected = True
         self._server.stop()
         self._log("Abletonian bridge stopped")
         super().disconnect()
+
+    def _start_queue_pump(self):
+        """Start the self-rescheduling drain. Runs on Live's main thread
+        (from __init__), so calling schedule_message here is safe."""
+
+        if getattr(self, "_disconnected", False):
+            return
+        if callable(getattr(self, "schedule_message", None)):
+            self.schedule_message(QUEUE_PUMP_TICK_DELAY, self._pump_queue)
+
+    def _pump_queue(self):
+        """schedule_message callback: drain the queue, then run again."""
+
+        if getattr(self, "_disconnected", False):
+            return
+        self._drain_queue()
+        try:
+            self.schedule_message(QUEUE_PUMP_TICK_DELAY, self._pump_queue)
+        except Exception:
+            self._log(f"could not reschedule the queue pump: {traceback.format_exc()}")
+
+    def update_display(self):
+        """Ableton ControlSurface hook called on Live's main thread (typically
+        about every 100 ms by Live's framework; not yet timed in Live here).
+        Drains the bridge queue alongside the self-rescheduling pump."""
+
+        parent = super()
+        if hasattr(parent, "update_display"):
+            parent.update_display()
+        self._drain_queue()
+
+    def _drain_queue(self):
+        """Run queued requests. Main thread only; never blocks.
+
+        A delay of 0 runs the callback now. A delay above 0 is handed to
+        Live's scheduler from here, the main thread, so the socket thread
+        never calls schedule_message.
+        """
+
+        pending = getattr(self, "_main_thread_queue", None)
+        if pending is None or getattr(self, "_disconnected", False):
+            return
+        scheduler = getattr(self, "schedule_message", None)
+        while True:
+            try:
+                delay, callback = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if delay > 0 and callable(scheduler):
+                    scheduler(delay, callback)
+                else:
+                    callback()
+            except Exception:
+                # run_request and tick report their own errors to the waiting
+                # socket thread; this guards the pump from anything else.
+                self._log(f"queued request failed: {traceback.format_exc()}")
 
     def handle_request(self, method, params):
         if method == "daw.health":
@@ -761,6 +829,7 @@ def _run_level_read(surface, params):
     """
 
     schedule_message = surface.schedule_message
+    pending = _main_thread_queue(surface)
 
     def song():
         return _live_object(surface, "song")
@@ -805,7 +874,10 @@ def _run_level_read(surface, params):
             )
             finished.set()
 
-    schedule_message(0, tick)
+    if pending is not None:
+        pending.put((0, tick))
+    else:
+        schedule_message(0, tick)
     stop = _stop_event(surface)
     deadline = time.monotonic() + window.seconds + LEVEL_READ_GRACE_SECONDS
     while not finished.wait(LEVEL_STOP_POLL_SECONDS):
@@ -837,6 +909,19 @@ def _stop_event(surface):
     return event if event is not None else threading.Event()
 
 
+def _main_thread_queue(surface):
+    """The surface's queue for the main thread, or None to schedule directly.
+
+    None for hosts without a queue or without schedule_message (minimal test
+    fakes, the import fallback).
+    """
+
+    pending = getattr(surface, "_main_thread_queue", None)
+    if pending is not None and callable(getattr(surface, "schedule_message", None)):
+        return pending
+    return None
+
+
 def _call_on_main_thread(surface, action, delay=0):
     schedule_message = getattr(surface, "schedule_message", None)
     if not callable(schedule_message):
@@ -859,7 +944,11 @@ def _call_on_main_thread(surface, action, delay=0):
         finally:
             completed.set()
 
-    schedule_message(delay, run_request)
+    pending = _main_thread_queue(surface)
+    if pending is not None:
+        pending.put((delay, run_request))
+    else:
+        schedule_message(delay, run_request)
     if not started.wait(REQUEST_START_TIMEOUT_SECONDS):
         with lock:
             if not started.is_set():
