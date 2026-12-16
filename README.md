@@ -81,6 +81,14 @@ colours, and native device insertion with `Track.insert_device` (Live 12.3+).
 Setup, the tool list, and how to register the server with Claude Code are in
 [`docs/engineering/live-control.md`](docs/engineering/live-control.md).
 
+## Android app for Ableton Move
+
+[`android/move-usb-audio/`](android/move-usb-audio/) is a separate Kotlin and
+C++ Android app that streams USB audio to Ableton Move. It is not part of the
+MCP server or the Remote Script, and it has its own README and build. GitHub CI
+only runs the Python tests and ruff and does not build the Android app, so
+changes there are checked by running its host tests and Gradle build locally.
+
 ## Ableton manual search
 
 `search_ableton_manual` searches a local Markdown copy of the Live Reference
