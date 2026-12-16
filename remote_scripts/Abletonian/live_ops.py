@@ -1760,15 +1760,45 @@ def prepare_batch(song, params):
     grouped_undo = callable(getattr(song, "begin_undo_step", None)) and callable(
         getattr(song, "end_undo_step", None)
     )
+    if not grouped_undo:
+        undo_steps = "none"
+    elif not atomic:
+        undo_steps = "per_operation"
+    else:
+        # Live keeps parameter value changes as a separate undo step from other
+        # changes, even inside one begin/end pair (Live 12.4.16 run on
+        # 2026-11-03, issue #26; confirmed in 12.4.17 on 2026-12-16, where an
+        # insert_device plus set_device_parameter batch needed two Undos). A
+        # batch of only one kind is one step.
+        has_parameter = any(_changes_parameter_values(op) for op in operations)
+        has_other = any(not _is_parameter_only(op) for op in operations)
+        undo_steps = "two" if has_parameter and has_other else "one"
     return {
         "operations": operations,
         "delete_targets": delete_targets,
         "atomic": atomic,
-        "summary": {
-            "grouped_undo": grouped_undo,
-            "undo_steps": ("one" if atomic else "per_operation") if grouped_undo else "none",
-        },
+        "summary": {"grouped_undo": grouped_undo, "undo_steps": undo_steps},
     }
+
+
+_PARAMETER_ONLY_METHODS = ("ableton.set_device_parameter", "ableton.set_mixer")
+
+
+def _changes_parameter_values(operation):
+    """True if the operation writes parameter values (a separate Live undo step)."""
+
+    if operation["method"] in _PARAMETER_ONLY_METHODS:
+        return True
+    if operation["method"] == "ableton.insert_device":
+        operation_params = operation.get("params", {})
+        return isinstance(operation_params, dict) and bool(operation_params.get("parameters"))
+    return False
+
+
+def _is_parameter_only(operation):
+    """True if the operation changes nothing but parameter values."""
+
+    return operation["method"] in _PARAMETER_ONLY_METHODS
 
 
 def run_batch_operation(song, plan, position):
