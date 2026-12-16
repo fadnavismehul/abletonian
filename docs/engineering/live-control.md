@@ -533,6 +533,28 @@ Checked in Live 12.4.16 on 2026-11-03 (PR #40, validation log below).
 
 ## Validation log
 
+### 0.11.2 plugin parameter display text
+
+Remote Script 0.11.2 (issue #16) lets `set_device_parameter` set a plugin
+parameter by the text the plugin shows, such as `"400 Hz"`:
+
+- Numbers with thousands separators are read (`"1,200 Hz"`, `"20,000.5 Hz"`),
+  and `"msec"` and `"sec"` are read as time units next to `ms` and `s`.
+  Units with no space (`"400Hz"`, `"1.5kHz"`) still work.
+- A knob that shows text at one end, such as `"Off"` at its minimum and
+  `"10 Hz"` to `"2000 Hz"` above it, is searched over the part of its range
+  that shows numbers. Exact text such as `"Off"` still matches by sampling.
+- Errors for text that cannot be matched, or is out of range, name the
+  display at the minimum and the maximum, so the caller can see the plugin's
+  format.
+
+This was tested only with fake parameters shaped like plugin displays (a
+linear 10 Hz to 2000 Hz cutoff like Valhalla Supermassive LowCut, a
+logarithmic 20 Hz to 20 kHz cutoff, millisecond and second delay times, and an
+"Off" knob). It has not been validated in Live against a real VST or AU
+plugin. Assumption to check: the plugin's `str_for_value` shows numbers the
+same way for any raw value, and the display switches from text to numbers once.
+
 ### 0.11.0 input selection and transport
 
 Remote Script 0.11.0 adds `ableton.set_track_input`, `ableton.select_track` and

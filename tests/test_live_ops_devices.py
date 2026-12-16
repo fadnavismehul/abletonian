@@ -338,5 +338,110 @@ class PrintedPathsResolveTests(unittest.TestCase):
                     self.assertEqual(read["path"], payload["path"])
 
 
+class PluginDisplayTextTests(unittest.TestCase):
+    """Display text on plugin-shaped parameters (issue #16).
+
+    Plugins show thousands separators ("1,200 Hz") and spell units their own
+    way ("250 msec"). Fakes only prove the code matches these shapes; no real
+    VST/AU plugin has been run in Live.
+    """
+
+    @staticmethod
+    def linear_hz():
+        # Valhalla Supermassive LowCut shape: raw 0..1 maps linearly to 10..2000 Hz.
+        return Param("LowCut", 0.5, display=lambda raw: f"{10 + raw * 1990:,.0f} Hz")
+
+    @staticmethod
+    def log_hz():
+        def shown(raw):
+            hz = 20 * 1000**raw
+            return f"{hz:.0f} Hz" if hz < 1000 else f"{hz / 1000:.2f} kHz"
+
+        return Param("Freq", 0.5, display=shown)
+
+    @staticmethod
+    def time_msec():
+        def shown(raw):
+            ms = 10000**raw
+            return f"{ms:.0f} msec" if ms < 1000 else f"{ms / 1000:.2f} sec"
+
+        return Param("Delay", 0.5, display=shown)
+
+    @staticmethod
+    def off_then_hz():
+        def shown(raw):
+            if raw < 0.05:
+                return "Off"
+            return f"{10 + (raw - 0.05) / 0.95 * 1990:.0f} Hz"
+
+        return Param("HighPass", 0.0, display=shown)
+
+    def assert_sets(self, parameter, text, expected_display):
+        raw = live_ops.value_for_display(parameter, text)
+        self.assertEqual(parameter.str_for_value(raw), expected_display, text)
+        return raw
+
+    def test_linear_frequency_accepts_plain_separated_and_khz_text(self):
+        knob = self.linear_hz()
+        for text, shown in (
+            ("400 Hz", "400 Hz"),
+            ("400Hz", "400 Hz"),
+            ("1,200 Hz", "1,200 Hz"),
+            ("1.2 kHz", "1,200 Hz"),
+            ("1.2kHz", "1,200 Hz"),
+        ):
+            with self.subTest(text=text):
+                self.assert_sets(knob, text, shown)
+
+    def test_log_frequency_accepts_hz_and_khz_text(self):
+        knob = self.log_hz()
+        self.assert_sets(knob, "400 Hz", "400 Hz")
+        self.assert_sets(knob, "2.5kHz", "2.50 kHz")
+
+    def test_time_accepts_msec_and_sec_text(self):
+        knob = self.time_msec()
+        self.assert_sets(knob, "250 msec", "250 msec")
+        self.assert_sets(knob, "0.5 sec", "500 msec")
+
+    def test_display_numbers_parse_with_separators_and_units(self):
+        self.assertEqual(live_ops.parse_display_number("1,200 Hz"), 1200.0)
+        self.assertEqual(live_ops.parse_display_number("20,000.5 Hz"), 20000.5)
+        self.assertEqual(live_ops.parse_display_number("250 msec"), 0.25)
+        self.assertEqual(live_ops.parse_display_number("0.5 sec"), 0.5)
+        self.assertEqual(live_ops.parse_display_number("1.5kHz"), 1500.0)
+        self.assertEqual(live_ops.parse_display_number("850 ms"), 0.85)
+
+    def test_off_at_minimum_does_not_block_a_numeric_search(self):
+        knob = self.off_then_hz()
+        self.assertEqual(knob.str_for_value(knob.min), "Off")
+        self.assert_sets(knob, "400 Hz", "400 Hz")
+        self.assert_sets(knob, "1,200 Hz", "1200 Hz")
+
+    def test_off_still_matches_the_minimum(self):
+        knob = self.off_then_hz()
+        self.assertEqual(live_ops.value_for_display(knob, "Off"), 0.0)
+        self.assertEqual(live_ops.value_for_display(knob, "off"), 0.0)
+
+    def test_out_of_range_error_shows_display_at_both_ends(self):
+        for knob, low, high in (
+            (self.linear_hz(), "10 Hz", "2,000 Hz"),
+            (self.off_then_hz(), "Off", "2000 Hz"),
+        ):
+            with self.subTest(low=low):
+                with self.assertRaises(LiveOpsError) as caught:
+                    live_ops.value_for_display(knob, "9000 Hz")
+                self.assertIn(f"'{low}' to '{high}'", str(caught.exception))
+
+    def test_unreadable_text_error_shows_display_at_both_ends(self):
+        for knob, low, high in (
+            (self.linear_hz(), "10 Hz", "2,000 Hz"),
+            (self.off_then_hz(), "Off", "2000 Hz"),
+        ):
+            with self.subTest(low=low):
+                with self.assertRaises(LiveOpsError) as caught:
+                    live_ops.value_for_display(knob, "banana")
+                self.assertIn(f"'{low}' to '{high}'", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
