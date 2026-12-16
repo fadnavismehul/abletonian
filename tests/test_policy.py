@@ -69,6 +69,8 @@ TOOL_OPERATIONS = {
     "open_macro_cockpit": "get_selected_rack_macros",
     "set_rack_macro_value": "set_rack_macro_value",
     "reload_remote_script": "reload_remote_script",
+    "level_match_device": "level_match_device",
+    "set_threshold_for_gain_reduction": "set_threshold_for_gain_reduction",
 }
 LOCAL_FILE_TOOLS = {"save_macro_cockpit", "show_macro_cockpit"}
 
@@ -619,6 +621,36 @@ class ToolBehaviourTests(unittest.TestCase):
                 except Exception:  # noqa: BLE001 - pydantic may reject it outright
                     pass
                 self.assertEqual(bridge.calls, [])
+
+
+class MixingWorkflowOperationTests(unittest.TestCase):
+    """Issue #60."""
+
+    def test_mixing_operations_are_transformative_and_gated_by_read_levels(self) -> None:
+        for name in ("level_match_device", "set_threshold_for_gain_reduction"):
+            with self.subTest(operation=name):
+                operation = OPERATIONS[name]
+                self.assertIs(operation.safety_class, SafetyClass.TRANSFORMATIVE)
+                self.assertEqual(operation.capability, "read_levels")
+                self.assertTrue(operation.composite)
+                annotations = operation.annotations()
+                self.assertFalse(annotations.read_only_hint)
+                self.assertTrue(annotations.destructive_hint)
+                self.assertTrue(annotations.idempotent_hint)
+
+    def test_missing_read_levels_capability_refuses_locally(self) -> None:
+        for tool_name, args in (
+            ("level_match_device", {"track": 0, "device": 0}),
+            ("set_threshold_for_gain_reduction", {"track": 0, "device": 0, "target_db": 3.0}),
+        ):
+            with self.subTest(tool=tool_name):
+                bridge = Bridge({"daw.health": HEALTH})
+                mcp = build_mcp(AbletonianConfig(), bridge=bridge)
+                asyncio.run(mcp.call_tool("check_bridge_health", {}))
+                result = asyncio.run(mcp.call_tool(tool_name, args))
+                text = result.content[0].text  # type: ignore[attr-defined]
+                self.assertIn("Not supported:", text)
+                self.assertEqual([c[0] for c in bridge.calls], ["daw.health"])
 
 
 if __name__ == "__main__":

@@ -1096,3 +1096,45 @@ class SetRackMacroValueToolTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.call_expecting_no_request("set_rack_macro_value", bad)
+
+
+class MixingToolValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bridge = PassthroughBridge()
+        self.mcp = build_mcp(AbletonianConfig(), bridge=self.bridge)
+
+    def call_expecting_no_request(self, tool: str, args: dict[str, object]) -> None:
+        try:
+            asyncio.run(self.mcp.call_tool(tool, args))
+        except Exception:  # noqa: BLE001 - a validation error is an acceptable refusal
+            pass
+        self.assertEqual(self.bridge.requests, [])
+
+    def test_mixing_tools_reject_bools_and_bad_bounds_before_bridge(self) -> None:
+        for bad in (
+            {"track": True, "device": 0},
+            {"track": 0, "device": False},
+            {"track": 0, "device": 0, "seconds": True},
+            {"track": 0, "device": 0, "seconds": 0.1},
+        ):
+            with self.subTest(tool="level_match_device", bad=bad):
+                self.call_expecting_no_request("level_match_device", bad)
+
+        for bad in (
+            {"track": True, "device": 0, "target_db": 3.0},
+            {"track": 0, "device": 0, "target_db": True},
+            {"track": 0, "device": 0, "target_db": 0.0},
+            {"track": 0, "device": 0, "target_db": 3.0, "max_steps": True},
+            {"track": 0, "device": 0, "target_db": 3.0, "max_steps": 20},
+        ):
+            with self.subTest(tool="set_threshold_for_gain_reduction", bad=bad):
+                self.call_expecting_no_request("set_threshold_for_gain_reduction", bad)
+
+    def test_mixing_tool_annotations_and_docstrings(self) -> None:
+        tools = {tool.name: tool for tool in asyncio.run(self.mcp.list_tools())}
+        for name in ("level_match_device", "set_threshold_for_gain_reduction"):
+            tool = tools[name]
+            self.assertFalse(tool.annotations.read_only_hint)
+            self.assertTrue(tool.annotations.destructive_hint)
+            self.assertTrue(tool.annotations.idempotent_hint)
+            self.assertIn("Device On", tool.description)

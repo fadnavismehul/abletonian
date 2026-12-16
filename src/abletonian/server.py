@@ -56,6 +56,11 @@ from abletonian.cockpit_store import CockpitStore, CockpitStoreError, write_text
 from abletonian.config import AbletonianConfig
 from abletonian.daws import get_daw_profile, list_daw_profiles
 from abletonian.manual import list_manual_editions, lookup_manual, search_manual
+from abletonian.mixing import MixingError
+from abletonian.mixing import level_match_device as run_level_match_device
+from abletonian.mixing import (
+    set_threshold_for_gain_reduction as run_set_threshold_for_gain_reduction,
+)
 from abletonian.policy import OPERATIONS, PolicyRefused, SafetyPolicy
 
 
@@ -1171,6 +1176,73 @@ def build_mcp(
         except ValueError as exc:
             return f"{exc}. Nothing was changed."
         return send("set_rack_macro_value", request)
+
+    @mcp.tool(annotations=_op("level_match_device"))
+    def level_match_device(
+        track: StrictInt | StrictStr,
+        device: StrictInt | StrictStr,
+        seconds: StrictFloat | StrictInt = 4.0,
+    ) -> str:
+        """Gain-match an audio effect by comparing Active vs Bypassed meter levels.
+
+        Playback must stay running on a representative loop for the two meter
+        windows (seconds on, then seconds bypassed). Temporarily turns Device On
+        Off while measuring and always restores Device On before returning.
+        Adjusts Output (or Gain on Utility); refuses if bypassed, silent, MIDI,
+        or lacking a continuous gain parameter.
+        """
+
+        try:
+            return run(
+                "level_match_device",
+                {"track": track, "device": device, "seconds": seconds},
+                lambda: run_level_match_device(
+                    policy, track=track, device=device, seconds=float(seconds)
+                ),
+            )
+        except MixingError as exc:
+            return f"Could not level-match device: {exc}"
+
+    @mcp.tool(annotations=_op("set_threshold_for_gain_reduction"))
+    def set_threshold_for_gain_reduction(
+        track: StrictInt | StrictStr,
+        device: StrictInt | StrictStr,
+        target_db: StrictFloat | StrictInt,
+        seconds: StrictFloat | StrictInt = 4.0,
+        tolerance_db: StrictFloat | StrictInt = 0.5,
+        max_steps: StrictInt = 6,
+    ) -> str:
+        """Adjust a compressor's Threshold until playback reduction matches target_db.
+
+        Samples a bypassed baseline first (always restoring Device On), then
+        binary-searches Threshold over playback windows of seconds until
+        measured meter reduction is within tolerance_db or max_steps finish.
+        Restores the original Threshold if an error happens mid-search.
+        """
+
+        try:
+            return run(
+                "set_threshold_for_gain_reduction",
+                {
+                    "track": track,
+                    "device": device,
+                    "target_db": target_db,
+                    "seconds": seconds,
+                    "tolerance_db": tolerance_db,
+                    "max_steps": max_steps,
+                },
+                lambda: run_set_threshold_for_gain_reduction(
+                    policy,
+                    track=track,
+                    device=device,
+                    target_db=float(target_db),
+                    seconds=float(seconds),
+                    tolerance_db=float(tolerance_db),
+                    max_steps=max_steps,
+                ),
+            )
+        except MixingError as exc:
+            return f"Could not set threshold for gain reduction: {exc}"
 
     @mcp.tool(annotations=READ_ONLY)
     def draft_action_plan(goal: str) -> str:

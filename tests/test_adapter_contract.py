@@ -143,6 +143,8 @@ class ProtocolContractTests(unittest.TestCase):
     def test_fake_capabilities_name_only_what_it_implements(self) -> None:
         adapter = fake_adapter()
         for operation in OPERATIONS.values():
+            if operation.composite:
+                continue
             with self.subTest(operation=operation.name):
                 advertised = operation.capability in adapter.capabilities()
                 implemented = _implemented(adapter, operation.name)
