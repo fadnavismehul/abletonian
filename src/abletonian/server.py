@@ -38,8 +38,11 @@ from abletonian.adapters.base import (
     RoutingChange,
     SidechainChange,
     TrackCreate,
+    TrackInputChange,
     TrackPropertiesChange,
     TrackQuery,
+    TrackSelect,
+    TransportRequest,
     UndoRequest,
     UnsupportedOperation,
 )
@@ -83,6 +86,7 @@ _BATCH_TYPES = {
     for kind in (
         ParameterChange,
         RoutingChange,
+        TrackInputChange,
         TrackPropertiesChange,
         DevicePropertiesChange,
         ChainPropertiesChange,
@@ -707,6 +711,92 @@ def build_mcp(
             RoutingChange(track=track, routing_type=routing_type, routing_channel=routing_channel),
         )
 
+    @mcp.tool(annotations=_op("set_track_input"))
+    def set_track_input(
+        track: int | str,
+        routing_type: str | None = None,
+        monitoring: int | str | None = None,
+        arm: StrictBool | None = None,
+        confirm: StrictBool = False,
+    ) -> str:
+        """Set what a track listens to and whether it records: its input (Audio
+        From / MIDI From), its monitoring, and its record arm. Changes the Live
+        Set; one Live undo step.
+
+        Send at least one of: routing_type, the input's display name as Live
+        shows it, such as "Ext. In" (a wrong name returns the choices);
+        monitoring, "in", "auto" or "off" (or 0, 1, 2); arm, true or false.
+        Regular tracks only: return and main tracks have no input. A track that
+        cannot be armed is refused. Everything is checked before anything is
+        changed, and if a later change fails the earlier ones are put back.
+        Arming a track while Live is playing with recording enabled (record
+        mode or session record) starts recording onto it immediately, so that
+        case needs confirm=true: check with the user first. Without it nothing
+        is changed. Arming when Live is stopped or not recording, or a track
+        that is already armed, does not need confirm. In apply_batch every
+        set_track_input with arm=true needs confirm=true. The result shows the
+        track's input, monitoring and arm state afterwards.
+        """
+
+        try:
+            request = TrackInputChange(
+                track=track,
+                routing_type=routing_type,
+                monitoring=monitoring,
+                arm=arm,
+                confirm=confirm,
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("set_track_input", request)
+
+    @mcp.tool(annotations=_op("select_track"))
+    def select_track(track: int | str) -> str:
+        """Select a track in Live, so the Live window shows it (including its
+        devices) and tools that act on "the selected track" use it. Any track
+        works, including return tracks and the main track.
+
+        Changes only which track is selected: no clip, device or setting
+        changes, and it is not an undo step. Returns the selected track.
+        """
+
+        try:
+            request = TrackSelect(track=track)
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("select_track", request)
+
+    @mcp.tool(annotations=_op("transport"))
+    def transport(
+        action: Literal["status", "play", "stop"] = "status",
+        time_beats: float | None = None,
+        record: StrictBool = False,
+        confirm: StrictBool = False,
+    ) -> str:
+        """Check or control Live's playback.
+
+        action "status" (default) only reads: whether Live is playing or
+        recording, the song position in beats and the tempo. It changes
+        nothing. "play" starts playback, from time_beats (quarter notes from
+        the start of the song, 0 or more) when given, else from where Live is.
+        "stop" stops playback and turns recording off.
+
+        Playing and stopping do not change the music, but they change what the
+        user hears, so only use them when asked. record=true with "play" turns
+        on Live's record mode, which writes into the Live Set in real time
+        (armed tracks record clips). That needs confirm=true: show the user
+        what is armed and ask first. Without confirm=true nothing changes.
+        Transport changes are not Live undo steps.
+        """
+
+        try:
+            request = TransportRequest(
+                action=action, time_beats=time_beats, record=record, confirm=confirm
+            )
+        except (TypeError, ValueError) as exc:
+            return f"{exc}. Nothing was changed."
+        return send("transport", request)
+
     @mcp.tool(annotations=_op("set_device_sidechain"))
     def set_device_sidechain(
         track: int | str,
@@ -882,7 +972,10 @@ def build_mcp(
         ableton.create_return_track, ableton.create_track, ableton.delete_device
         (needs "confirm": true), ableton.set_device_sidechain, ableton.set_clip_gain,
         ableton.set_clip_color, ableton.set_clip_name, ableton.create_midi_clip,
-        ableton.write_clip_notes (mode "replace" needs "confirm": true).
+        ableton.write_clip_notes (mode "replace" needs "confirm": true),
+        ableton.set_track_input (arming a track while Live is playing with
+        recording enabled starts recording at once, so in a batch every
+        set_track_input with "arm": true needs "confirm": true).
         params use the same names as the matching tools. The batch stops at the
         first failure and reports what completed.
 
