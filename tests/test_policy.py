@@ -67,6 +67,7 @@ TOOL_OPERATIONS = {
     "execute_drum_rack_extraction": "execute_drum_rack_extraction",
     "generate_macro_cockpit": "get_selected_rack_macros",
     "open_macro_cockpit": "get_selected_rack_macros",
+    "set_rack_macro_value": "set_rack_macro_value",
     "reload_remote_script": "reload_remote_script",
 }
 LOCAL_FILE_TOOLS = {"save_macro_cockpit", "show_macro_cockpit"}

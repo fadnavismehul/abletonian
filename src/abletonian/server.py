@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from pydantic import StrictBool, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 
 from abletonian.adapters.base import (
     AdapterError,
@@ -33,6 +33,7 @@ from abletonian.adapters.base import (
     MidiClipCreate,
     MixerChange,
     ParameterChange,
+    RackMacroValueSet,
     RackRef,
     ReturnTrackCreate,
     RoutingChange,
@@ -1141,6 +1142,35 @@ def build_mcp(
             return f"Could not write the cockpit page: {exc}"
         opened = bool(open_url(path.resolve().as_uri())) if open_in_browser else False
         return json.dumps({"path": str(path), "opened_in_browser": opened}, indent=2)
+
+    @mcp.tool(annotations=_op("set_rack_macro_value"))
+    def set_rack_macro_value(
+        track: StrictInt | StrictStr,
+        device: StrictInt | StrictStr,
+        macro: StrictInt,
+        value: StrictFloat | StrictInt | StrictStr | dict[StrictStr, StrictFloat | StrictInt],
+        fingerprint: StrictStr,
+    ) -> str:
+        """Move one macro of a Rack in real time (one Live undo step).
+
+        Requires the rack fingerprint returned by generate_macro_cockpit or
+        cockpit.rack_fingerprint so stale cockpits never move the wrong macro.
+        macro is 1 to 16 (hidden or unmapped macros are refused). value accepts
+        a raw number, display text (such as "0.0 dB"), or {"raw": <number>};
+        out-of-range values raise an error and are never silently clamped.
+        """
+
+        try:
+            request = RackMacroValueSet(
+                track=track,
+                device=device,
+                macro=macro,
+                value=value,
+                fingerprint=fingerprint,
+            )
+        except ValueError as exc:
+            return f"{exc}. Nothing was changed."
+        return send("set_rack_macro_value", request)
 
     @mcp.tool(annotations=READ_ONLY)
     def draft_action_plan(goal: str) -> str:

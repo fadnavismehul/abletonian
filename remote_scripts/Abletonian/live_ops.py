@@ -13,6 +13,8 @@ Track references accept:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 import time
@@ -59,7 +61,7 @@ BATCHABLE_METHODS = (
 
 
 # Mutating methods that run in one undo step but are not allowed in a batch.
-UNDO_STEP_METHODS = ("ableton.load_browser_item",)
+UNDO_STEP_METHODS = ("ableton.load_browser_item", "ableton.set_rack_macro_value")
 
 
 class LiveOpsError(RuntimeError):
@@ -344,32 +346,7 @@ def _parameter_matches(device, parameter, wanted):
     return False
 
 
-def get_selected_rack_macros(song, params):
-    """Read the macros of the selected Rack. Never changes the Live Set.
-
-    ``track`` and ``device`` pick a rack explicitly. Without them the selected
-    track is used, and its selected device if that is a rack, else the first
-    rack on the track.
-    """
-
-    track_ref = params.get("track")
-    if track_ref is None:
-        kind, index, track = _locate_track(song, song.view.selected_track)
-    else:
-        kind, index, track = resolve_track(song, track_ref)
-    devices = _tuple(track.devices)
-
-    device_ref = params.get("device")
-    if device_ref is not None:
-        device_index, device = resolve_device(track, device_ref)
-        selection = "explicit"
-    else:
-        device_index, device, selection = _selected_or_first_rack(track, devices)
-    if not _is_rack(device):
-        raise LiveOpsError(
-            f"device '{_str(device.name)}' on track '{_str(track.name)}' is not a Rack"
-        )
-
+def _rack_payload(kind, index, track, device_index, device, selection):
     macro_parameters = _macro_parameters(device)
     mapped = _tuple(_get(device, "macros_mapped", None)) or None
     visible = _get(device, "visible_macro_count", None)
@@ -413,6 +390,122 @@ def get_selected_rack_macros(song, params):
         "selection": selection,
         "visible_macro_count": None if visible is None else int(visible),
         "macros": macros,
+    }
+
+
+def _rack_fingerprint(rack):
+    """Same SHA-256 identity hash as ``abletonian.cockpit.rack_fingerprint``."""
+
+    device = rack.get("device") or {}
+    identity = {
+        "class_name": device.get("class_name"),
+        "name": device.get("name"),
+        "chain_names": device.get("chain_names", []),
+        "macros": [
+            [m.get("index"), m.get("original_name"), m.get("name"), m.get("is_mapped")]
+            for m in rack.get("macros", [])
+            if isinstance(m, dict)
+        ],
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def get_selected_rack_macros(song, params):
+    """Read the macros of the selected Rack. Never changes the Live Set.
+
+    ``track`` and ``device`` pick a rack explicitly. Without them the selected
+    track is used, and its selected device if that is a rack, else the first
+    rack on the track.
+    """
+
+    track_ref = params.get("track")
+    if track_ref is None:
+        kind, index, track = _locate_track(song, song.view.selected_track)
+    else:
+        kind, index, track = resolve_track(song, track_ref)
+    devices = _tuple(track.devices)
+
+    device_ref = params.get("device")
+    if device_ref is not None:
+        device_index, device = resolve_device(track, device_ref)
+        selection = "explicit"
+    else:
+        device_index, device, selection = _selected_or_first_rack(track, devices)
+    if not _is_rack(device):
+        raise LiveOpsError(
+            f"device '{_str(device.name)}' on track '{_str(track.name)}' is not a Rack"
+        )
+    return _rack_payload(kind, index, track, device_index, device, selection)
+
+
+def set_rack_macro_value(song, params):
+    """Move one macro of a Rack, verifying the cockpit fingerprint (issue #8).
+
+    Refuses stale fingerprints, unmapped or hidden macros, non-racks, and
+    out-of-range values (never silently clamps). Runs in one Live undo step.
+    """
+
+    kind, index, track = resolve_track(song, _required(params, "track"))
+    path, device_index, device, _owner = resolve_device_path(track, _required(params, "device"))
+    macro = _required(params, "macro")
+    if isinstance(macro, bool) or not isinstance(macro, int) or not 1 <= macro <= MAX_RACK_MACROS:
+        raise InvalidValue(f"macro must be an integer from 1 to {MAX_RACK_MACROS}, got {macro!r}")
+    fingerprint = _required(params, "fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise InvalidValue("fingerprint must be a non-empty string from generate_macro_cockpit")
+    value = _required(params, "value")
+    if isinstance(value, bool) or (isinstance(value, dict) and isinstance(value.get("raw"), bool)):
+        raise InvalidValue("macro value cannot be a boolean", VALUE_HINT)
+    check_value_shape(value, f"Macro {macro}")
+
+    if not _is_rack(device):
+        raise InvalidValue(
+            f"device '{_str(device.name)}' on track '{_str(track.name)}' is not a Rack",
+            DEVICE_HINT,
+        )
+    rack = _rack_payload(kind, index, track, device_index, device, "explicit")
+    live_fp = _rack_fingerprint(rack)
+    if live_fp != fingerprint:
+        raise InvalidValue(
+            f"rack '{_str(device.name)}' fingerprint '{live_fp}' does not match "
+            f"'{fingerprint}'; regenerate the macro cockpit before moving controls"
+        )
+
+    macro_parameters = _macro_parameters(device)
+    visible = _get(device, "visible_macro_count", None)
+    if visible is not None and macro > int(visible):
+        raise InvalidValue(
+            f"macro {macro} is hidden on '{_str(device.name)}' "
+            f"(only {int(visible)} macros are visible)"
+        )
+    if macro > len(macro_parameters):
+        raise InvalidValue(
+            f"rack '{_str(device.name)}' has only {len(macro_parameters)} macros"
+        )
+    mapped = _tuple(_get(device, "macros_mapped", None)) or None
+    if mapped is not None and macro <= len(mapped) and not bool(mapped[macro - 1]):
+        raise InvalidValue(
+            f"macro {macro} ('{_str(macro_parameters[macro - 1].name)}') on "
+            f"'{_str(device.name)}' is not mapped"
+        )
+
+    parameter = macro_parameters[macro - 1]
+    reading = resolve_value(parameter, value, allow_clamp=False)
+    before = _param_payload(parameter, compact=True)
+    parameter.value = reading["raw"]
+    return {
+        "track": _track_ref_payload(kind, index, track),
+        "device": {"index": device_index, "name": _str(device.name), "path": path},
+        "macro": {
+            "index": macro,
+            "name": _str(parameter.name),
+            "original_name": _str(_get(parameter, "original_name", parameter.name)),
+        },
+        "fingerprint": live_fp,
+        "before": before,
+        "after": _param_payload(parameter, compact=True),
+        "read_as": reading["read_as"],
     }
 
 
@@ -2444,7 +2537,7 @@ def check_value_shape(value, label):
     )
 
 
-def resolve_value(parameter, value):
+def resolve_value(parameter, value, allow_clamp=True):
     """Work out the raw value that ``value`` means for ``parameter``.
 
     - ``{"raw": n}`` is the raw value ``n``.
@@ -2471,11 +2564,15 @@ def resolve_value(parameter, value):
     if isinstance(value, bool):
         value = float(value)
     if isinstance(value, (int, float)):
-        return _resolve_number(parameter, float(value), low, high)
+        return _resolve_number(parameter, float(value), low, high, allow_clamp=allow_clamp)
     text = str(value)
-    raw = value_for_display(parameter, text)
+    raw = value_for_display(parameter, text, allow_clamp=allow_clamp)
     _check_range(parameter, raw, low, high)
-    note = _clamp_note(f"'{name}'", text, _display(parameter, raw), raw, low, high)
+    note = (
+        _clamp_note(f"'{name}'", text, _display(parameter, raw), raw, low, high)
+        if allow_clamp
+        else None
+    )
     return {"raw": raw, "read_as": "display", "note": note}
 
 
@@ -2486,7 +2583,7 @@ def _check_range(parameter, raw, low, high, hint=VALUE_HINT):
         )
 
 
-def _resolve_number(parameter, number, low, high):
+def _resolve_number(parameter, number, low, high, allow_clamp=True):
     """Read a bare JSON number (issue #43).
 
     A bare number is the raw value, except where that would surprise:
@@ -2518,7 +2615,7 @@ def _resolve_number(parameter, number, low, high):
         if index is not None:
             display_raw = low + index
     elif unitless:
-        display_raw = _display_lookup(parameter, text)
+        display_raw = _display_lookup(parameter, text, allow_clamp=allow_clamp)
 
     if in_range:
         if display_raw is not None and _display(parameter, display_raw) != shown:
@@ -2564,9 +2661,9 @@ def _resolve_number(parameter, number, low, high):
     raise InvalidValue(f"value {number} is outside '{name}' range {low}..{high}", hint)
 
 
-def _display_lookup(parameter, text):
+def _display_lookup(parameter, text, allow_clamp=True):
     try:
-        return value_for_display(parameter, text)
+        return value_for_display(parameter, text, allow_clamp=allow_clamp)
     except LiveOpsError:
         return None
 
@@ -2575,7 +2672,7 @@ def _format_number(number):
     return f"{number:g}"
 
 
-def value_for_display(parameter, text):
+def value_for_display(parameter, text, allow_clamp=True):
     """Find the raw value whose display matches ``text``. Never writes."""
 
     name = _str(parameter.name)
@@ -2598,7 +2695,9 @@ def value_for_display(parameter, text):
         low_number = parse_display_number(_display(parameter, low))
         high_number = parse_display_number(_display(parameter, high))
         if None not in (low_number, high_number) and low_number != high_number:
-            return _search_display(parameter, _display, low, high, target, text)
+            return _search_display(
+                parameter, _display, low, high, target, text, allow_clamp=allow_clamp
+            )
 
     # The ends do not show distinct numbers: the display is text ("1/8"), or
     # Live gives the same text for every value. Look at what Live shows
@@ -2613,7 +2712,14 @@ def value_for_display(parameter, text):
         span = _numeric_span(parameter, samples)
         if span is not None:
             return _search_display(
-                parameter, _display, span[0], span[1], target, text, bounds=(low, high)
+                parameter,
+                _display,
+                span[0],
+                span[1],
+                target,
+                text,
+                bounds=(low, high),
+                allow_clamp=allow_clamp,
             )
     raise _no_display_match(parameter, text, target, samples, low, high)
 
@@ -2844,7 +2950,7 @@ def _list_texts(texts):
     return f"{head}, ... {texts[-1]} ({len(texts)} in all)"
 
 
-def _search_display(parameter, reader, low, high, target, text, bounds=None):
+def _search_display(parameter, reader, low, high, target, text, bounds=None, allow_clamp=True):
     """Bisect for the raw value whose number display is ``target``.
 
     The caller has checked that both ends show distinct numbers. ``bounds`` is
@@ -2862,6 +2968,20 @@ def _search_display(parameter, reader, low, high, target, text, bounds=None):
     if target <= bottom or target >= top:
         edge = (low if rising else high) if target <= bottom else (high if rising else low)
         _check_display_match(parameter, reader, edge, target, text, full_low, full_high)
+        if not allow_clamp:
+            edge_text = reader(parameter, edge)
+            edge_shown = parse_display_number(edge_text)
+            clamped = edge_shown is not None and edge_shown != target and (
+                math.isinf(edge_shown)
+                or math.isinf(target)
+                or abs(edge_shown - target) > _display_resolution(edge_text)
+            )
+            if clamped:
+                raise InvalidValue(
+                    f"value '{text}' is outside '{_str(parameter.name)}' range "
+                    f"'{reader(parameter, full_low)}' to '{reader(parameter, full_high)}'",
+                    VALUE_HINT,
+                )
         return edge
     # Displays are rounded, so many raw values show the same number. Find the
     # span of raw values that display the target and aim for its middle.
@@ -4519,6 +4639,7 @@ _HANDLERS = {
     "ableton.list_devices": list_devices,
     "ableton.get_device": get_device,
     "ableton.get_selected_rack_macros": get_selected_rack_macros,
+    "ableton.set_rack_macro_value": set_rack_macro_value,
     "ableton.set_device_parameter": set_device_parameter,
     "ableton.set_track_output_routing": set_track_output_routing,
     "ableton.set_track_properties": set_track_properties,

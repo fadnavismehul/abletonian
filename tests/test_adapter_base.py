@@ -15,6 +15,7 @@ from abletonian.adapters.base import (
     DeviceInsert,
     MidiClipCreate,
     MixerChange,
+    RackMacroValueSet,
     TrackInputChange,
     TrackQuery,
     TrackSelect,
@@ -358,6 +359,29 @@ class ErrorTests(unittest.TestCase):
         error = UnsupportedOperation("set_track_output_routing")
         self.assertIn("set track output routing", str(error))
 
+
+
+class RackMacroValueSetTests(unittest.TestCase):
+    def test_validates_macro_fingerprint_and_value(self) -> None:
+        for bad in (
+            {"track": True, "device": 0, "macro": 1, "value": 64, "fingerprint": "abc"},
+            {"track": 0, "device": False, "macro": 1, "value": 64, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 0, "value": 64, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 17, "value": 64, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": True, "value": 64, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 1, "value": True, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 1, "value": "  ", "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 1, "value": {"raw": True}, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 1, "value": {"x": 1}, "fingerprint": "abc"},
+            {"track": 0, "device": 0, "macro": 1, "value": 64, "fingerprint": "  "},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                RackMacroValueSet(**bad)  # type: ignore[arg-type]
+        req = RackMacroValueSet(track=0, device="Rack", macro=5, value="0.0 dB", fingerprint="fp1")
+        self.assertEqual(
+            req.params(),
+            {"track": 0, "device": "Rack", "macro": 5, "value": "0.0 dB", "fingerprint": "fp1"},
+        )
 
 
 class ProtocolTests(unittest.TestCase):

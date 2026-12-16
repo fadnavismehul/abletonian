@@ -3,6 +3,7 @@ import unittest
 
 import _bootstrap  # noqa: F401
 
+from abletonian.adapters.base import RackRef
 from abletonian.adapters.fake import (
     FakeAbletonAdapter,
     FakeAbletonState,
@@ -14,10 +15,12 @@ from abletonian.adapters.fake import (
     FakeTrack,
 )
 from abletonian.cockpit import (
+    CONTROL_CAPABILITY,
     SCHEMA_VERSION,
     CockpitError,
     MacroCockpitSpec,
     generate_macro_cockpit,
+    macro_value_request,
     rack_fingerprint,
     render_cockpit_text,
 )
@@ -223,6 +226,37 @@ class MacroCockpitSpecTests(unittest.TestCase):
         self.assertIn("[ 1] Brightness (was Macro 1): 64 [#####-----]", text)
         self.assertIn("Left out (unmapped): 9 Macro 9", text)
         self.assertIn("Note: The selected device is not a Rack", text)
+
+    def test_macro_value_request_validates_control_id_permission_and_bounds(self) -> None:
+        rack = adapter_for(FakeRackDevice("r", "Keys Rack", NAMED_MACROS)).get_selected_rack_macros(
+            RackRef()
+        )
+        health = {
+            "adapter_type": "ableton_remote_script",
+            "capabilities": ["read_rack_macros", CONTROL_CAPABILITY],
+        }
+        connected = generate_macro_cockpit(rack, health)
+        cid = connected.controls[0].id
+        self.assertEqual(
+            macro_value_request(connected, cid, 90),
+            {
+                "track": connected.source["track_index"],
+                "device": connected.source["device_index"],
+                "macro": connected.controls[0].source_macro_index,
+                "value": 90,
+                "fingerprint": connected.source["fingerprint"],
+            },
+        )
+        for bad_val in (-1, 128, True, {"raw": 200}, "  ", []):
+            with self.subTest(bad_val=bad_val), self.assertRaises(CockpitError):
+                macro_value_request(connected, cid, bad_val)  # type: ignore[arg-type]
+        with self.assertRaises(CockpitError):
+            macro_value_request(connected, "unknown-control", 64)
+        readonly = generate_macro_cockpit(
+            rack, {"adapter_type": "ableton_remote_script", "capabilities": ["read_rack_macros"]}
+        )
+        with self.assertRaises(CockpitError):
+            macro_value_request(readonly, cid, 64)
 
 
 if __name__ == "__main__":
