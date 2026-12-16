@@ -152,6 +152,9 @@ _OPERATIONS = (
         "set_device_parameter", SafetyClass.TRANSFORMATIVE, "set_device_parameter", repeatable=True
     ),
     Operation(
+        "set_rack_macro_value", SafetyClass.REALTIME, "set_rack_macro_value", repeatable=True
+    ),
+    Operation(
         "set_track_output_routing",
         SafetyClass.TRANSFORMATIVE,
         "set_track_output_routing",

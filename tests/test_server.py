@@ -1041,3 +1041,58 @@ class InputAndTransportToolTests(unittest.TestCase):
         self.assertIn("time_beats must be", text)
         self.assertEqual(self.bridge.requests, [])
         self.call_expecting_no_request("transport", {"action": "pause"})
+
+
+class SetRackMacroValueToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bridge = PassthroughBridge()
+        self.mcp = build_mcp(AbletonianConfig(), bridge=self.bridge)
+
+    def call(self, tool: str, args: dict[str, object]) -> str:
+        return tool_text(asyncio.run(self.mcp.call_tool(tool, args)))
+
+    def call_expecting_no_request(self, tool: str, args: dict[str, object]) -> None:
+        try:
+            asyncio.run(self.mcp.call_tool(tool, args))
+        except Exception:  # noqa: BLE001 - a validation error is an acceptable refusal
+            pass
+        self.assertEqual(self.bridge.requests, [])
+    def test_sends_set_rack_macro_value(self) -> None:
+        self.call(
+            "set_rack_macro_value",
+            {
+                "track": 0,
+                "device": "C78 Core Kit",
+                "macro": 5,
+                "value": 64,
+                "fingerprint": "abcd1234abcd1234",
+            },
+        )
+        self.assertEqual(
+            self.bridge.requests,
+            [
+                (
+                    "ableton.set_rack_macro_value",
+                    {
+                        "track": 0,
+                        "device": "C78 Core Kit",
+                        "macro": 5,
+                        "value": 64,
+                        "fingerprint": "abcd1234abcd1234",
+                    },
+                )
+            ],
+        )
+
+    def test_rejects_bad_macro_or_fingerprint_before_bridge(self) -> None:
+        for bad in (
+            {"track": 0, "device": 0, "macro": 0, "value": 64, "fingerprint": "abcd"},
+            {"track": 0, "device": 0, "macro": True, "value": 64, "fingerprint": "abcd"},
+            {"track": True, "device": 0, "macro": 1, "value": 64, "fingerprint": "abcd"},
+            {"track": 0, "device": False, "macro": 1, "value": 64, "fingerprint": "abcd"},
+            {"track": 0, "device": 0, "macro": 1, "value": True, "fingerprint": "abcd"},
+            {"track": 0, "device": 0, "macro": 1, "value": {"raw": True}, "fingerprint": "abcd"},
+            {"track": 0, "device": 0, "macro": 1, "value": 64, "fingerprint": "  "},
+        ):
+            with self.subTest(bad=bad):
+                self.call_expecting_no_request("set_rack_macro_value", bad)

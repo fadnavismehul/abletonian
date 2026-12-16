@@ -29,6 +29,7 @@ from abletonian.adapters.base import (
     MidiClipCreate,
     MixerChange,
     ParameterChange,
+    RackMacroValueSet,
     RackRef,
     ReturnTrackCreate,
     RoutingChange,
@@ -337,6 +338,9 @@ class FakeAbletonAdapter:
 
     def select_track(self, request: TrackSelect) -> dict[str, Any]:
         raise UnsupportedOperation(TrackSelect.OPERATION)
+
+    def set_rack_macro_value(self, request: RackMacroValueSet) -> dict[str, Any]:
+        raise UnsupportedOperation(RackMacroValueSet.OPERATION)
 
     def transport(self, request: TransportRequest) -> dict[str, Any]:
         raise UnsupportedOperation(TransportRequest.OPERATION)

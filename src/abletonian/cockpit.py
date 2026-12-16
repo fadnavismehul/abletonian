@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -375,6 +376,91 @@ def generate_macro_cockpit(
         omitted_macros=tuple(omitted),
         warnings=tuple(warnings),
     )
+
+
+def macro_value_request(
+    spec: MacroCockpitSpec,
+    control_id: str,
+    value: float | int | str | dict[str, float],
+) -> dict[str, Any]:
+    """Build a ``set_rack_macro_value`` payload from an untrusted UI event.
+
+    Verifies that the cockpit permits live control, that ``control_id`` is a
+    real control in ``spec``, and that numeric values lie within the macro's
+    reported bounds.
+    """
+
+    if not spec.permissions.get("control_macro_values"):
+        raise CockpitError(
+            f"cockpit '{spec.id}' is read-only (capability '{CONTROL_CAPABILITY}' absent)"
+        )
+    if not isinstance(control_id, str) or not control_id:
+        raise CockpitError("control_id must be a non-empty string")
+    try:
+        control = spec.control(control_id)
+    except KeyError as exc:
+        raise CockpitError(f"unknown control '{control_id}' in cockpit '{spec.id}'") from exc
+    fingerprint = spec.source.get("fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise CockpitError("cockpit has no rack fingerprint")
+    track_kind = spec.source.get("track_kind", "track")
+    track_index = spec.source.get("track_index")
+    if track_kind == "master":
+        track_ref: int | str = "master"
+    elif (
+        track_kind == "return"
+        and isinstance(track_index, int)
+        and not isinstance(track_index, bool)
+    ):
+        track_ref = f"return:{track_index}"
+    elif isinstance(track_index, int) and not isinstance(track_index, bool):
+        track_ref = track_index
+    else:
+        track_name = spec.source.get("track_name")
+        if not isinstance(track_name, str) or not track_name:
+            raise CockpitError("cockpit source has no track reference")
+        track_ref = track_name
+    device_index = spec.source.get("device_index")
+    device_name = spec.source.get("device_name")
+    if isinstance(device_index, int) and not isinstance(device_index, bool):
+        device_ref: int | str = device_index
+    elif isinstance(device_name, str) and device_name:
+        device_ref = device_name
+    else:
+        raise CockpitError("cockpit source has no device reference")
+
+    if isinstance(value, bool):
+        raise CockpitError("macro value cannot be a boolean")
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or not control.min <= num <= control.max:
+            raise CockpitError(
+                f"value {value} is outside '{control.label}' range {control.min}..{control.max}"
+            )
+    elif isinstance(value, dict):
+        if set(value.keys()) != {"raw"}:
+            raise CockpitError('raw value object must be {"raw": <number>}')
+        raw = value["raw"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise CockpitError('raw value must be a number in {"raw": <number>}')
+        num = float(raw)
+        if not math.isfinite(num) or not control.min <= num <= control.max:
+            raise CockpitError(
+                f"value {raw} is outside '{control.label}' range {control.min}..{control.max}"
+            )
+    elif isinstance(value, str):
+        if not value.strip():
+            raise CockpitError("display text value cannot be empty")
+    else:
+        raise CockpitError("macro value must be a number, display text, or {'raw': number}")
+
+    return {
+        "track": track_ref,
+        "device": device_ref,
+        "macro": control.source_macro_index,
+        "value": value,
+        "fingerprint": fingerprint,
+    }
 
 
 def rack_fingerprint(rack: dict[str, Any]) -> str:

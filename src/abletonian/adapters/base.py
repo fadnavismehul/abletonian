@@ -620,6 +620,51 @@ class BrowserLoad(_Request):
 
 
 @dataclass(frozen=True)
+class RackMacroValueSet(_Request):
+    """Move one macro of a Rack, verified against the cockpit fingerprint."""
+
+    OPERATION: ClassVar[str] = "set_rack_macro_value"
+    MAX_MACROS: ClassVar[int] = 16
+
+    track: TrackRef
+    device: DeviceRef
+    macro: int
+    value: ParameterValue
+    fingerprint: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.track, bool) or not isinstance(self.track, (int, str)):
+            raise ValueError("track must be an index or name")
+        if isinstance(self.device, bool) or not isinstance(self.device, (int, str)):
+            raise ValueError("device must be an index, name, or path")
+        if (
+            isinstance(self.macro, bool)
+            or not isinstance(self.macro, int)
+            or not 1 <= self.macro <= self.MAX_MACROS
+        ):
+            raise ValueError(f"macro must be an integer from 1 to {self.MAX_MACROS}")
+        if not isinstance(self.fingerprint, str) or not self.fingerprint.strip():
+            raise ValueError("fingerprint must be a non-empty string")
+        val = self.value
+        if isinstance(val, bool):
+            raise ValueError("value must be a number, display text, or {'raw': number}")
+        if isinstance(val, (int, float)):
+            if not math.isfinite(val):
+                raise ValueError("value must be finite")
+        elif isinstance(val, str):
+            if not val.strip():
+                raise ValueError("value text cannot be empty")
+        elif isinstance(val, Mapping):
+            if set(val.keys()) != {"raw"}:
+                raise ValueError("value object must be {'raw': number}")
+            raw = val["raw"]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+                raise ValueError("raw value must be a finite number")
+        else:
+            raise ValueError("value must be a number, display text, or {'raw': number}")
+
+
+@dataclass(frozen=True)
 class TrackSelect(_Request):
     """Select a track (any kind) in Live's view. Not a Change: not batchable."""
 
@@ -878,6 +923,8 @@ class DawAdapter(Protocol):
     def load_browser_item(self, change: BrowserLoad) -> dict[str, Any]: ...
 
     def select_track(self, request: TrackSelect) -> dict[str, Any]: ...
+
+    def set_rack_macro_value(self, request: RackMacroValueSet) -> dict[str, Any]: ...
 
     def transport(self, request: TransportRequest) -> dict[str, Any]: ...
 

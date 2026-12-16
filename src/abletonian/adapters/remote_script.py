@@ -33,6 +33,7 @@ from abletonian.adapters.base import (
     MidiClipCreate,
     MixerChange,
     ParameterChange,
+    RackMacroValueSet,
     RackRef,
     ReturnTrackCreate,
     RoutingChange,
@@ -228,6 +229,9 @@ class RemoteScriptAdapter:
         return self._send(change)
 
     def select_track(self, request: TrackSelect) -> dict[str, Any]:
+        return self._send(request)
+
+    def set_rack_macro_value(self, request: RackMacroValueSet) -> dict[str, Any]:
         return self._send(request)
 
     def transport(self, request: TransportRequest) -> dict[str, Any]:

@@ -358,9 +358,10 @@ code lives and decisions made while building it.
     `FakePlainDevice`, macros on `FakeDrumRackDevice`, and
     `ableton.get_selected_rack_macros`.
   - `remote_scripts/Abletonian/live_ops.py`: `get_selected_rack_macros`
-    (read-only, runs on Live's main thread like every bridge call).
-  - `remote_scripts/Abletonian/bridge_server.py`: adapter 0.3.0 advertises
-    `read_rack_macros` and lists `set_rack_macro_value` as unsupported.
+    (read-only) and `set_rack_macro_value` (realtime, single undo step,
+    fingerprint-checked, refuses out-of-range values without clamping).
+  - `remote_scripts/Abletonian/bridge_server.py`: adapter 0.12.0 advertises
+    `read_rack_macros` and `set_rack_macro_value`.
   - `src/abletonian/server.py`: MCP tools `generate_macro_cockpit`,
     `save_macro_cockpit`, `list_saved_macro_cockpits`, `open_macro_cockpit`,
     `show_macro_cockpit`.

@@ -24,6 +24,7 @@ from abletonian.adapters.base import (
     MidiClipCreate,
     MixerChange,
     ParameterChange,
+    RackMacroValueSet,
     RackRef,
     ReturnTrackCreate,
     RoutingChange,
@@ -629,6 +630,34 @@ class MidiAdapterTests(unittest.TestCase):
                     {"track": 1, "clip": 0, "notes": [note], "mode": "replace", "confirm": True},
                 ),
             ],
+        )
+
+
+class SetRackMacroValueAdapterTests(unittest.TestCase):
+    def test_sends_set_rack_macro_value(self) -> None:
+        bridge = RecordingBridge({"daw.health": HEALTH})
+        adapter = RemoteScriptAdapter(bridge)
+        adapter.set_rack_macro_value(
+            RackMacroValueSet(
+                track=0,
+                device=0,
+                macro=5,
+                value=64,
+                fingerprint="abcd1234abcd1234",
+            )
+        )
+        self.assertEqual(
+            bridge.calls[-1],
+            (
+                "ableton.set_rack_macro_value",
+                {
+                    "track": 0,
+                    "device": 0,
+                    "macro": 5,
+                    "value": 64,
+                    "fingerprint": "abcd1234abcd1234",
+                },
+            ),
         )
 
 
